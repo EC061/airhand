@@ -325,7 +325,7 @@ const en: Record<MsgKey, Msg> = {
   "extend.on": "Active on {display} ({w}×{h})",
   "extend.failed": "Couldn't start extended display ({detail})",
   "extend.unavailableWindows": "Not available on the remote computer: Airhand needs to be installed for all users with the virtual display driver",
-  "extend.unavailableMac": "Not available on this Mac",
+  "extend.unavailableMac": "Not available on the remote Mac",
   "extend.unavailableLinux": "Not available on the remote Linux computer: no free X11 RandR output/CRTC was found",
   "extend.notAllowed": "The remote computer's settings don't allow extended virtual displays (extend_display in config.toml)",
   "extend.resolution": "Aspect ratio & resolution",

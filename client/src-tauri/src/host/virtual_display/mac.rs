@@ -708,7 +708,7 @@ fn run() {
             let extend_want = if w.stopping || !can_create {
                 None
             } else {
-                w.extend_wanted(now)
+                w.extend_wanted_with_gen(now)
             };
             (w.sessions(now), w.ready, w.stopping, privacy, extend_want)
         };
@@ -746,15 +746,33 @@ fn run() {
             super::publish(&w);
             bump();
         }
-        // 管理扩展虚拟显示器（独立的非镜像副屏）
-        match (&extended, extend_want) {
-            (Some((cur_spec, vd, _)), Some(want)) if *cur_spec == want => {
+        // 管理扩展虚拟显示器（独立的非镜像副屏；CGVirtualDisplay 固定 60 Hz，仅 hz 变化不重建）
+        let same_mac_spec = |a: airhand_proto::session::VirtualDisplaySpec,
+                             b: airhand_proto::session::VirtualDisplaySpec| {
+            a.width == b.width && a.height == b.height && a.hidpi == b.hidpi
+        };
+        match (&mut extended, extend_want) {
+            (Some((cur_spec, vd, _)), Some((_, want))) if same_mac_spec(*cur_spec, want) => {
                 if CGDisplayMirrorsDisplay(vd.id) != 0 {
                     mirror(vd.id, 0);
                     bump();
                 }
+                let display_name = if CGDisplayIsMain(vd.id) {
+                    "Main".into()
+                } else {
+                    format!("Display {}", vd.id)
+                };
+                *cur_spec = want;
+                let mut w = HUB.wants.lock().unwrap();
+                if w.extend_wanted(Instant::now()) == Some(want) {
+                    let target = Some((want, display_name));
+                    if w.extend_active != target {
+                        w.extend_active = target;
+                        super::publish(&w);
+                    }
+                }
             }
-            (_, Some(want)) => {
+            (_, Some((want_gen, want))) => {
                 extended = None;
                 extend_mode_watch = None;
                 let shape = Shape::for_extend(want);
@@ -779,13 +797,15 @@ fn run() {
                         );
                         extended = Some((want, vd, power::keep_running()));
                         let mut w = HUB.wants.lock().unwrap();
-                        w.extend_active = Some((want, display_name));
-                        w.extend_failed = None;
-                        super::publish(&w);
+                        if w.extend_wanted(Instant::now()) == Some(want) {
+                            w.extend_active = Some((want, display_name));
+                            w.extend_failed = None;
+                            super::publish(&w);
+                        }
                         bump();
                     }
                     Err(e) => {
-                        super::fail_extend(crate::host::capture::wire_detail(&e));
+                        super::fail_extend_gen(Some(want_gen), crate::host::capture::wire_detail(&e));
                     }
                 }
             }

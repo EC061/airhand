@@ -59,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -101,7 +102,7 @@ private val MONITOR_PRESETS = listOf(
  * * 单击屏幕呼出简洁的显示器 OSD 悬浮条（4 秒自动隐藏），提供分辨率/比例、清晰度/画质、编码格式、
  *   画面缩放、状态浮层、声音与断开连接控制。
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MonitorSession(
     session: RemoteSession,
@@ -131,9 +132,26 @@ fun MonitorSession(
     var confirmExit by remember { mutableStateOf(false) }
     var scaleMode by remember { mutableStateOf(ScaleMode.FIT) }
     var showStats by remember { mutableStateOf(settings.showStats) }
+    var unsupportedHost by remember(session) { mutableStateOf(false) }
 
     LaunchedEffect(video) { video?.let { view.setVideoSize(it.first, it.second) } }
     LaunchedEffect(scaleMode) { view.scaleMode = scaleMode }
+
+    // 旧版本宿主机或手机宿主机不会发送 extend 事件：避免永远停在“正在创建无线副屏…”
+    LaunchedEffect(phase, extendState, os) {
+        if (extendState != null) {
+            unsupportedHost = false
+        } else if (phase == RemoteSession.Phase.Live) {
+            if (os == OsKind.ANDROID || os == OsKind.IOS) {
+                unsupportedHost = true
+            } else {
+                delay(5_000L)
+                if (session.extendState.value == null) unsupportedHost = true
+            }
+        } else {
+            unsupportedHost = false
+        }
+    }
 
     // 画面正常显示后，OSD 悬浮条 4 秒自动隐藏
     LaunchedEffect(osdVisible, settingsOpen, rendered) {
@@ -250,28 +268,29 @@ fun MonitorSession(
             }
         }
 
-        // 副屏准备中 / 失败 / 连接状态盖层
+        // 副屏准备中 / 失败 / 连接状态盖层（纯黑不透明，杜绝等待或失败期间透出任何底帧）
         val statusCovered = SessionStatus(session, big = false, onExit = onExit)
         if (!statusCovered && phase == RemoteSession.Phase.Live) {
             val st = extendState
-            val errorMsg: String? = when (st) {
-                ExtendState.UNAVAILABLE -> stringResource(
+            val errorMsg: String? = when {
+                unsupportedHost -> stringResource(R.string.monitor_unsupported_host)
+                st == ExtendState.UNAVAILABLE -> stringResource(
                     when (os) {
                         OsKind.MAC -> R.string.extend_unavailable_mac
                         OsKind.LINUX -> R.string.extend_unavailable_linux
                         else -> R.string.extend_unavailable_windows
                     },
                 )
-                ExtendState.NOT_ALLOWED -> stringResource(R.string.extend_not_allowed)
-                ExtendState.FAILED -> stringResource(R.string.extend_failed, extendDetail ?: "—")
-                ExtendState.OFF -> stringResource(R.string.monitor_stopped)
+                st == ExtendState.NOT_ALLOWED -> stringResource(R.string.extend_not_allowed)
+                st == ExtendState.FAILED -> stringResource(R.string.extend_failed, extendDetail ?: "—")
+                st == ExtendState.OFF -> stringResource(R.string.monitor_stopped)
                 else -> null
             }
             if (errorMsg != null) {
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.85f)),
+                        .background(Color.Black),
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(
@@ -296,10 +315,22 @@ fun MonitorSession(
                             textAlign = TextAlign.Center,
                         )
                         Spacer(Modifier.height(24.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             if (st == ExtendState.FAILED || st == ExtendState.OFF) {
                                 Button(onClick = { session.setExtend(extendSpec) }) {
                                     Text(stringResource(R.string.retry))
+                                }
+                                OutlinedButton(onClick = {
+                                    session.setExtend(VirtualDisplaySpec(1920, 1080, hz = 60))
+                                    session.setFps(60)
+                                }) {
+                                    Text(stringResource(R.string.monitor_retry_1080p), color = Color.White)
+                                }
+                                OutlinedButton(onClick = { settingsOpen = true }) {
+                                    Text(stringResource(R.string.monitor_settings), color = Color.White)
                                 }
                             }
                             OutlinedButton(onClick = onExit) {
@@ -312,7 +343,7 @@ fun MonitorSession(
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.78f)),
+                        .background(Color.Black),
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(
@@ -397,8 +428,9 @@ private fun MonitorSettingsSheet(
     val encoder by session.encoder.collectAsState()
     val audioOn by session.audioOn.collectAsState()
     val settings by app.settings.flow.collectAsState()
+    val cfg = LocalConfiguration.current
     val dm = ctx.resources.displayMetrics
-    val nativeSpec = remember(dm.widthPixels, dm.heightPixels, spec.hz, spec.hidpi) {
+    val nativeSpec = remember(cfg.orientation, cfg.screenWidthDp, cfg.screenHeightDp, dm.widthPixels, dm.heightPixels, spec.hz, spec.hidpi) {
         VirtualDisplaySpec.matchScreen(dm.widthPixels, dm.heightPixels, hz = spec.hz, hidpi = spec.hidpi)
     }
 

@@ -360,7 +360,7 @@
     <string name="extend_on_hz">Active on %1$s (%2$d×%3$d @ %4$d Hz). Drag windows from the remote desktop onto this screen</string>
     <string name="extend_failed">Couldn\'t start extended display (%1$s)</string>
     <string name="extend_unavailable_windows">Not available on the remote computer: Airhand needs to be installed for all users with the virtual display driver</string>
-    <string name="extend_unavailable_mac">Not available on this Mac</string>
+    <string name="extend_unavailable_mac">Not available on the remote Mac</string>
     <string name="extend_unavailable_linux">Not available on the remote Linux computer: no free X11 RandR output/CRTC was found</string>
     <string name="extend_not_allowed">The remote computer\'s settings don\'t allow extended virtual displays (extend_display in config.toml)</string>
     <string name="extend_resolution">Aspect ratio &amp; resolution</string>
@@ -589,5 +589,7 @@
     <string name="monitor_setting_up_hint">Waiting for the remote computer to attach the virtual display and draw its first frame</string>
     <string name="monitor_unavailable_title">Second monitor unavailable</string>
     <string name="monitor_stopped">The extended virtual display was turned off on the remote computer</string>
+    <string name="monitor_unsupported_host">The remote device does not support extended virtual displays (update Airhand on the computer)</string>
+    <string name="monitor_retry_1080p">Try 1080p 60 Hz</string>
     <string name="monitor_disconnect_text">Disconnect this second monitor from “%1$s” and remove the virtual display?</string>
 </resources>

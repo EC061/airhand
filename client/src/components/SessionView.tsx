@@ -310,6 +310,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
                 <span>
                   {showingAll ? t("session.allDisplays") : t("session.display", { n: s.currentDisplay + 1 })}
                 </span>
+                {s.extendState === "failed" && <span className="tb-dot warn" />}
                 <IconChevron size={14} />
               </button>
               {menu === "display" && (
@@ -996,6 +997,7 @@ function ExtendDisplaySection({ s }: { s: RemoteSession }) {
   if (!st) return null;
   const active = st === "on" || st === "starting";
   const usable = st !== "unavailable" && st !== "notAllowed";
+  const privacyBlocking = s.privacyState === "on" || s.privacyState === "starting";
   const hint =
     st === "unavailable"
       ? s.hostPlatform === "mac"
@@ -1028,7 +1030,7 @@ function ExtendDisplaySection({ s }: { s: RemoteSession }) {
         <input
           type="checkbox"
           className="switch"
-          disabled={!usable}
+          disabled={!usable || privacyBlocking}
           checked={active}
           onChange={(e) => {
             s.setExtend(e.target.checked ? s.extendSpec : null);

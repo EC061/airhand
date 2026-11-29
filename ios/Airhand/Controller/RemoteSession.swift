@@ -481,8 +481,8 @@ final class RemoteSession {
             let detail = e.str("detail")
             main {
                 let was = self.extendState
-                // 与防窥模式一致，跟着对方说的变：开启 / 启动中记着当前规格供断线重连携带
-                self.extendWanted = state.active ? self.extendSpec : nil
+                // 仅在扩展关闭或失败时清掉本地期望，不把其他控制端的扩展状态写入本机的 extendWanted（避免重连劫持）
+                if !state.active { self.extendWanted = nil }
                 self.extendState = state
                 self.extendDisplay = display
                 self.extendDetail = detail

@@ -90,6 +90,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -1348,12 +1349,13 @@ private fun ExtendDisplay(session: RemoteSession, os: OsKind) {
         )
         return
     }
+    val cfg = LocalConfiguration.current
     val dm = ctx.resources.displayMetrics
-    val defaultHz = remember(ctx) { if (os == OsKind.MAC) 60 else deviceMaxRefreshHz(ctx) }
-    val nativeSpec = remember(dm.widthPixels, dm.heightPixels, currentSpec.hz, currentSpec.hidpi) {
+    val defaultHz = remember(ctx, os) { if (os == OsKind.MAC) 60 else deviceMaxRefreshHz(ctx) }
+    val nativeSpec = remember(cfg.orientation, cfg.screenWidthDp, cfg.screenHeightDp, dm.widthPixels, dm.heightPixels, currentSpec.hz, currentSpec.hidpi) {
         VirtualDisplaySpec.matchScreen(dm.widthPixels, dm.heightPixels, hz = currentSpec.hz, hidpi = currentSpec.hidpi)
     }
-    LaunchedEffect(session, dm.widthPixels, dm.heightPixels, defaultHz) {
+    LaunchedEffect(session, cfg.orientation, cfg.screenWidthDp, cfg.screenHeightDp, dm.widthPixels, dm.heightPixels, defaultHz) {
         session.seedExtendSpec(VirtualDisplaySpec.matchScreen(dm.widthPixels, dm.heightPixels, hz = defaultHz))
     }
     val hint = when (s) {

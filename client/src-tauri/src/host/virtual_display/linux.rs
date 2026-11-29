@@ -25,7 +25,7 @@ use x11rb::protocol::randr::{
 };
 
 use super::HUB;
-use crate::host::x11::{self, X11};
+use crate::host::x11::X11;
 
 /// 本程序创建的 RandR 模式名前缀（关闭及崩溃恢复时据此识别并清理）
 const MODE_PREFIX: &str = "AIRHAND_";
@@ -96,14 +96,20 @@ fn bump() {
     HUB.displays.send_modify(|g| *g = g.wrapping_add(1));
 }
 
-/// 启动时清理上次异常退出遗留的 `AIRHAND_*` 模式（如果还挂在某个 CRTC 上则先关闭它）
+/// 启动时清理上次异常退出遗留的 `AIRHAND_*` 模式（每进程仅执行一次，避免进程内重启误删活跃副屏）
 pub(super) fn recover() {
-    let Ok(x) = X11::connect() else {
-        return;
-    };
-    if let Err(e) = cleanup_leftovers(&x) {
-        warn!("can't clean up leftover X11 virtual display modes: {e:#}");
-    }
+    static RECOVERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    RECOVERED.get_or_init(|| {
+        if ACTIVE_ON.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(x) = X11::connect() else {
+            return;
+        };
+        if let Err(e) = cleanup_leftovers(&x) {
+            warn!("can't clean up leftover X11 virtual display modes: {e:#}");
+        }
+    });
 }
 
 fn run() {
@@ -114,7 +120,11 @@ fn run() {
         let (wanted, stopping) = {
             let w = HUB.wants.lock().unwrap();
             let stopping = w.stopping;
-            let wanted = if stopping { None } else { w.extend_wanted(now) };
+            let wanted = if stopping {
+                None
+            } else {
+                w.extend_wanted_with_gen(now)
+            };
             (wanted, stopping)
         };
 
@@ -128,7 +138,10 @@ fn run() {
                 ACTIVE_ON.store(false, Ordering::Relaxed);
                 deactivate(old);
             }
-            super::fail_extend("the extended virtual display was turned off externally".into());
+            super::fail_extend_gen(
+                wanted.map(|(g, _)| g),
+                "the extended virtual display was turned off externally".into(),
+            );
             bump();
             if stopping {
                 break;
@@ -138,16 +151,18 @@ fn run() {
         }
 
         match (&mut active, wanted) {
-            (Some(a), Some(spec)) if a.spec == spec => {
+            (Some(a), Some((_, spec))) if a.spec == spec => {
                 // 已就绪，确保状态已发布
                 let mut w = HUB.wants.lock().unwrap();
-                let target = Some((spec, a.output_name.clone()));
-                if w.extend_active != target {
-                    w.extend_active = target;
-                    super::publish(&w);
+                if w.extend_wanted(Instant::now()) == Some(spec) {
+                    let target = Some((spec, a.output_name.clone()));
+                    if w.extend_active != target {
+                        w.extend_active = target;
+                        super::publish(&w);
+                    }
                 }
             }
-            (Some(a), Some(spec)) => {
+            (Some(a), Some((want_gen, spec))) => {
                 // 分辨率或横竖屏切换：优先原地重配同一 CRTC（不断开输出，副屏窗口不会被赶回主屏）
                 match reconfigure_in_place(a, spec) {
                     Ok(()) => {
@@ -160,9 +175,11 @@ fn run() {
                             "X11 extended virtual display reconfigured in place"
                         );
                         let mut w = HUB.wants.lock().unwrap();
-                        w.extend_active = Some((spec, name));
-                        w.extend_failed = None;
-                        super::publish(&w);
+                        if w.extend_wanted(Instant::now()) == Some(spec) {
+                            w.extend_active = Some((spec, name));
+                            w.extend_failed = None;
+                            super::publish(&w);
+                        }
                         bump();
                     }
                     Err(e) => {
@@ -187,19 +204,21 @@ fn run() {
                                 ACTIVE_ON.store(true, Ordering::Relaxed);
                                 active = Some(created);
                                 let mut w = HUB.wants.lock().unwrap();
-                                w.extend_active = Some((spec, name));
-                                w.extend_failed = None;
-                                super::publish(&w);
+                                if w.extend_wanted(Instant::now()) == Some(spec) {
+                                    w.extend_active = Some((spec, name));
+                                    w.extend_failed = None;
+                                    super::publish(&w);
+                                }
                                 bump();
                             }
                             Err(e) => {
-                                super::fail_extend(format!("{e:#}"));
+                                super::fail_extend_gen(Some(want_gen), format!("{e:#}"));
                             }
                         }
                     }
                 }
             }
-            (None, Some(spec)) => match activate(spec) {
+            (None, Some((want_gen, spec))) => match activate(spec) {
                 Ok(created) => {
                     let name = created.output_name.clone();
                     info!(
@@ -212,13 +231,15 @@ fn run() {
                     ACTIVE_ON.store(true, Ordering::Relaxed);
                     active = Some(created);
                     let mut w = HUB.wants.lock().unwrap();
-                    w.extend_active = Some((spec, name));
-                    w.extend_failed = None;
-                    super::publish(&w);
+                    if w.extend_wanted(Instant::now()) == Some(spec) {
+                        w.extend_active = Some((spec, name));
+                        w.extend_failed = None;
+                        super::publish(&w);
+                    }
                     bump();
                 }
                 Err(e) => {
-                    super::fail_extend(format!("{e:#}"));
+                    super::fail_extend_gen(Some(want_gen), format!("{e:#}"));
                 }
             },
             (Some(_), None) => {
@@ -298,10 +319,9 @@ fn check_randr(x: &X11) -> Result<()> {
     Ok(())
 }
 
-/// 识别已知的虚拟显示输出 Provider（如 `evdi` / `vkms`），不碰双显卡 PRIME/NVIDIA 等物理 GPU
+/// 识别纯内核虚拟显示输出 Provider（`vkms`），排除物理 GPU 及 DisplayLink 扩展坞（`evdi`）
 fn is_virtual_provider_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("evdi") || lower.contains("vkms")
+    name.to_ascii_lowercase().contains("vkms")
 }
 
 fn is_virtual_output_name(name: &str) -> bool {
@@ -515,13 +535,19 @@ fn activate(spec: VirtualDisplaySpec) -> Result<Active> {
     if candidates.is_empty() {
         attached_providers = attach_virtual_sink_providers(&x);
         if !attached_providers.is_empty() {
-            candidates = find_candidates(&x)?;
+            match find_candidates(&x) {
+                Ok(c) => candidates = c,
+                Err(e) => {
+                    detach_providers(&x, &attached_providers);
+                    return Err(e);
+                }
+            }
         }
     }
     if candidates.is_empty() {
         detach_providers(&x, &attached_providers);
         bail!(
-            "no free virtual X11 RandR output was found (configure VirtualHeads, evdi, vkms, or xserver-xorg-video-dummy)"
+            "no free virtual X11 RandR output was found (configure VirtualHeads, vkms, or xserver-xorg-video-dummy)"
         );
     }
 
@@ -547,6 +573,9 @@ fn compute_target_screen(
     saved: SavedScreen,
     range: &randr::GetScreenSizeRangeReply,
 ) -> Result<(u16, u16)> {
+    if i16::try_from(place_x).is_err() || place_x < 0 {
+        bail!("extended desktop CRTC x position {place_x} exceeds X11 i16 range");
+    }
     let req_w = place_x
         .checked_add(spec.width as i32)
         .ok_or_else(|| anyhow!("extended desktop width overflow"))?;
@@ -606,13 +635,15 @@ fn try_activate_candidate(
         .check()
     {
         let _ = x.conn.randr_destroy_mode(mode_id);
+        let _ = x.sync();
         return Err(e).with_context(|| format!("RandR AddOutputMode on {}", cand.name));
     }
 
     if target_w > saved.width || target_h > saved.height {
         let fb_w = target_w.max(saved.width);
         let fb_h = target_h.max(saved.height);
-        x.conn
+        if let Err(e) = x
+            .conn
             .randr_set_screen_size(
                 root,
                 fb_w,
@@ -621,7 +652,12 @@ fn try_activate_candidate(
                 scaled_mm(fb_h, saved.height, saved.mm_height),
             )?
             .check()
-            .context("RandR SetScreenSize")?;
+        {
+            let _ = x.conn.randr_delete_output_mode(cand.output, mode_id);
+            let _ = x.conn.randr_destroy_mode(mode_id);
+            let _ = x.sync();
+            return Err(e).context("RandR SetScreenSize");
+        }
     }
 
     // 刷新资源获取最新时间戳，启用 CRTC
@@ -676,6 +712,15 @@ fn try_activate_candidate(
     }
 }
 
+/// 校验 `a.crtc` 仍独占 `a.output` 且使用 `a.mode`，避免桌面环境重分配 CRTC 后误关物理显示器
+fn crtc_still_owned_by_us(x: &X11, a: &Active, config_ts: u32) -> bool {
+    x.conn
+        .randr_get_crtc_info(a.crtc, config_ts)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some_and(|info| info.mode == a.mode && info.outputs == [a.output])
+}
+
 /// 原地切换已开启副屏的分辨率 / 横竖屏：保持 CRTC 始终开启，避免窗口管理器将副屏窗口移回主屏
 fn reconfigure_in_place(a: &mut Active, spec: VirtualDisplaySpec) -> Result<()> {
     let spec = spec.sanitized();
@@ -683,6 +728,13 @@ fn reconfigure_in_place(a: &mut Active, spec: VirtualDisplaySpec) -> Result<()> 
     check_randr(&x)?;
     let root = x.root();
     let res = x.conn.randr_get_screen_resources(root)?.reply()?;
+    if !crtc_still_owned_by_us(&x, a, res.config_timestamp) {
+        bail!(
+            "X11 CRTC {} is no longer exclusively bound to {}",
+            a.crtc,
+            a.output_name
+        );
+    }
     let range = x.conn.randr_get_screen_size_range(root)?.reply()?;
 
     let other_bounds = active_crtc_bounds(&x, &res, Some(a.crtc));
@@ -700,6 +752,7 @@ fn reconfigure_in_place(a: &mut Active, spec: VirtualDisplaySpec) -> Result<()> 
             .check()
     {
         let _ = x.conn.randr_destroy_mode(new_mode);
+        let _ = x.sync();
         return Err(e).with_context(|| format!("RandR AddOutputMode on {}", a.output_name));
     }
 
@@ -722,12 +775,25 @@ fn reconfigure_in_place(a: &mut Active, spec: VirtualDisplaySpec) -> Result<()> 
             if new_mode != a.mode {
                 let _ = x.conn.randr_delete_output_mode(a.output, new_mode);
                 let _ = x.conn.randr_destroy_mode(new_mode);
+                let _ = x.sync();
             }
             return Err(e).context("RandR SetScreenSize (grow)");
         }
     }
 
     let res2 = x.conn.randr_get_screen_resources_current(root)?.reply()?;
+    if !crtc_still_owned_by_us(&x, a, res2.config_timestamp) {
+        if new_mode != a.mode {
+            let _ = x.conn.randr_delete_output_mode(a.output, new_mode);
+            let _ = x.conn.randr_destroy_mode(new_mode);
+            let _ = x.sync();
+        }
+        bail!(
+            "X11 CRTC {} changed ownership before SetCrtcConfig on {}",
+            a.crtc,
+            a.output_name
+        );
+    }
     let reply = x
         .conn
         .randr_set_crtc_config(
@@ -767,6 +833,7 @@ fn reconfigure_in_place(a: &mut Active, spec: VirtualDisplaySpec) -> Result<()> 
             if new_mode != a.mode {
                 let _ = x.conn.randr_delete_output_mode(a.output, new_mode);
                 let _ = x.conn.randr_destroy_mode(new_mode);
+                let _ = x.sync();
             }
             bail!(
                 "in-place SetCrtcConfig failed on {} ({:?})",
@@ -786,19 +853,31 @@ fn deactivate(a: Active) {
             .ok()
             .and_then(|c| c.reply().ok())
         {
-            let _ = x.conn.randr_set_crtc_config(
-                a.crtc,
-                x11rb::CURRENT_TIME,
-                res.config_timestamp,
-                0,
-                0,
-                x11rb::NONE,
-                Rotation::ROTATE0,
-                &[],
-            );
+            // 仅当 CRTC 仍独占我们的虚拟输出和模式时才关闭它，绝不误关被桌面环境重分配给物理显示器的 CRTC
+            let owned = crtc_still_owned_by_us(&x, &a, res.config_timestamp);
+            if owned {
+                let _ = x.conn.randr_set_crtc_config(
+                    a.crtc,
+                    x11rb::CURRENT_TIME,
+                    res.config_timestamp,
+                    0,
+                    0,
+                    x11rb::NONE,
+                    Rotation::ROTATE0,
+                    &[],
+                );
+            } else {
+                warn!(
+                    crtc = a.crtc,
+                    output = %a.output_name,
+                    "skipping CRTC disable during teardown: CRTC is no longer owned by Airhand virtual output"
+                );
+            }
             let _ = x.conn.randr_delete_output_mode(a.output, a.mode);
             let _ = x.conn.randr_destroy_mode(a.mode);
-            restore_screen_size(&x, Some(a.saved));
+            if owned {
+                restore_screen_size(&x, Some(a.saved));
+            }
             let _ = x.sync();
         }
         detach_providers(&x, &a.attached_providers);
@@ -806,13 +885,27 @@ fn deactivate(a: Active) {
 }
 
 fn is_active_still_on(a: &Active) -> bool {
+    // 瞬时 X11 连接或查询失败不误判为"被外部关闭"；仅在 RandR 明确报告输出已脱离我们的 CRTC 时返回 false
     let Ok(x) = X11::connect() else {
-        return false;
+        return true;
     };
-    let Ok(mons) = x11::monitors(&x) else {
-        return false;
+    let Some(res) = x
+        .conn
+        .randr_get_screen_resources_current(x.root())
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        return true;
     };
-    mons.iter().any(|m| m.name == a.output_name)
+    let Some(out) = x
+        .conn
+        .randr_get_output_info(a.output, res.config_timestamp)
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        return true;
+    };
+    out.crtc == a.crtc && crtc_still_owned_by_us(&x, a, res.config_timestamp)
 }
 
 fn cleanup_leftovers(x: &X11) -> Result<()> {
@@ -1030,9 +1123,9 @@ pub(crate) fn cvt_rb_mode_info(width: u16, height: u16, hz: u8, name_len: u16) -
     const MIN_V_BACK_PORCH: u32 = 6;
     const CLOCK_STEP_KHZ: f64 = 250.0;
 
-    let w = width as u32;
-    let h = height as u32;
-    let v_field_rate = hz as f64;
+    let w = (width.clamp(480, 3840) & !1) as u32;
+    let h = (height.clamp(480, 3840) & !1) as u32;
+    let v_field_rate = hz.clamp(30, 120) as f64;
 
     // 按宽高比选择标准垂直同步脉宽（CVT 1.2 表 3-3）
     let v_sync = if h * 4 == w * 3 {
@@ -1114,7 +1207,7 @@ mod tests {
         assert!(!is_virtual_output_name("DP-1"));
         assert!(!is_virtual_output_name("eDP-1"));
 
-        assert!(is_virtual_provider_name("evdi"));
+        assert!(!is_virtual_provider_name("evdi"));
         assert!(is_virtual_provider_name("VKMS"));
         assert!(!is_virtual_provider_name("modesetting"));
         assert!(!is_virtual_provider_name("NVIDIA-0"));
@@ -1146,7 +1239,8 @@ mod tests {
         let (w, h) = compute_target_screen(1920, 1080, spec, saved, &range).unwrap();
         assert_eq!((w, h), (4480, 2160));
 
-        // 超过 u16::MAX 时在 i32 层直接报错而不截断溢出
+        // 超过 i16::MAX / u16::MAX 时在 i32 层直接报错而不截断溢出
+        assert!(compute_target_screen(33_000, 1080, spec, saved, &range).is_err());
         assert!(compute_target_screen(64000, 1080, spec, saved, &range).is_err());
 
         // 物理毫米按原 DPI 比例缩放

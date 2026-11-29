@@ -511,9 +511,23 @@ class RemoteSession(
                 displays.value = h.displays
                 currentDisplay.value = h.current
                 if (h.hostname.isNotBlank() && saved?.alias.isNullOrBlank()) hostName.value = h.hostname
+                // macOS 虚拟显示器固定 60 Hz：修正初始扩展规格与目标帧率，避免显示/请求不可达的高刷
+                if (h.platform == OsKind.MAC) {
+                    if (extendSpec.value.hz > 60) extendSpec.value = extendSpec.value.copy(hz = 60)
+                    extendWanted?.takeIf { it.hz > 60 }?.let { extendWanted = it.copy(hz = 60) }
+                }
                 // 用户选的格式；自动时选双方都支持的压缩率最高的格式（对方能编码、本机能硬件解码）
                 val best = pickCodec(codecs)
-                if (quality.value.codec != best) setQuality(quality.value.copy(codec = best)) else refreshSettings()
+                val curQ = quality.value
+                val targetFps = if (h.platform == OsKind.MAC) minOf(curQ.fps, 60) else curQ.fps
+                if (curQ.codec != best || curQ.fps != targetFps) {
+                    val preset = Preset.matchClarity(curQ)
+                    val nextQ = (preset?.qualityForFps(best, targetFps) ?: curQ.copy(codec = best, fps = targetFps))
+                        .copy(drawCursor = monitorMode)
+                    setQuality(nextQ)
+                } else {
+                    refreshSettings()
+                }
             }
             "encoder" -> encoder.value = EncoderInfo(
                 Codec.fromWire(e.optString("codec")) ?: Codec.H264,
@@ -564,6 +578,7 @@ class RemoteSession(
                 notices.value = m
             }
             "clipboard" -> {
+                if (monitorMode) return
                 val text = e.optString("text")
                 if (text.isNotEmpty()) {
                     scope.launch {
@@ -574,6 +589,7 @@ class RemoteSession(
             }
             // 对方复制了文件：换一个 key，放进手机的剪贴板（别的应用读的时候才取），通知里可以保存到下载
             "clipboardFiles" -> {
+                if (monitorMode) return
                 val h = handle
                 val s = sid
                 val items = e.optJSONArray("items") ?: return
@@ -594,8 +610,8 @@ class RemoteSession(
             }
             "extend" -> {
                 val s = ExtendState.fromWire(e.optStringOrNull("state"))
-                // 与防窥模式一致，跟着对方说的变：开启 / 启动中记着当前规格供断线重连携带
-                extendWanted = if (s.active) extendSpec.value else null
+                // 被动观察到的其他控制端扩展状态不写入 extendWanted；专用副屏模式保留 extendWanted 防止重连退化为普通远程控制
+                if (!monitorMode && !s.active) extendWanted = null
                 extendDisplay.value = e.optStringOrNull("display")
                 extendDetail.value = e.optStringOrNull("detail")
                 extendState.value = s
@@ -683,7 +699,10 @@ class RemoteSession(
         if (r.contains("\"err\"")) Log.w(TAG, "${cmd.optString("cmd")} failed: $r")
     }
 
-    fun setSurface(surface: Surface?) = decoder.setSurface(surface)
+    fun setSurface(surface: Surface?) {
+        if (surface == null) frameRendered.value = false
+        decoder.setSurface(surface)
+    }
 
     /** 输入事件（触控、键盘）。`now=false` 的会和后面的鼠标移动合并 */
     fun input(events: List<Any>, now: Boolean = true) {
@@ -705,16 +724,16 @@ class RemoteSession(
         setQuality(next)
     }
 
-    /** 无线副屏切换刷新率（60 / 90 / 120 Hz）：同步更新虚拟显示器刷新率与串流帧率 */
+    /** 无线副屏切换刷新率（60 / 90 / 120 Hz）：开启状态下同步更新虚拟显示器刷新率与串流帧率，未开启时仅记录规格 */
     fun setMonitorRefreshRate(hz: Int) {
         val targetHz = hz.coerceIn(30, 120)
         val nextSpec = extendSpec.value.copy(hz = targetHz)
         if (monitorMode || extendState.value?.active == true) {
             setExtend(nextSpec)
+            setFps(targetHz)
         } else {
             setExtendSpec(nextSpec)
         }
-        setFps(targetHz)
     }
 
     /**

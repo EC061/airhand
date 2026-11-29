@@ -113,9 +113,13 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     var deleting by remember { mutableStateOf<SavedDevice?>(null) }
     val clipHasText = rememberClipHasText()
 
-    fun nativeMonitorSpec(): VirtualDisplaySpec {
+    fun nativeMonitorSpec(hostOs: OsKind? = null): VirtualDisplaySpec {
         val dm = ctx.resources.displayMetrics
-        return VirtualDisplaySpec.matchScreen(dm.widthPixels, dm.heightPixels, hz = deviceMaxRefreshHz(ctx))
+        val hz = when (hostOs) {
+            OsKind.WINDOWS, OsKind.LINUX -> deviceMaxRefreshHz(ctx)
+            else -> 60
+        }
+        return VirtualDisplaySpec.matchScreen(dm.widthPixels, dm.heightPixels, hz = hz)
     }
 
     // 第一次连接失败：在原地显示原因，会话作废
@@ -143,11 +147,12 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         if (cur != null && cur.code == parsed && cur.monitorMode == monitorMode && cur.phase.value !is RemoteSession.Phase.Failed && cur.phase.value !is RemoteSession.Phase.Closed) return
         error = null
         errorCode = null
+        val knownOs = devices.firstOrNull { it.code == parsed }?.hostOs?.let(OsKind::of)
         app.startSession(
             parsed,
             viewOnly = monitorMode,
             monitorMode = monitorMode,
-            initialExtend = if (monitorMode) nativeMonitorSpec() else null,
+            initialExtend = if (monitorMode) nativeMonitorSpec(knownOs) else null,
         )
         focus.clearFocus()
     }
@@ -322,12 +327,13 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                 askUser = null
                 error = null
                 errorCode = null
+                val knownOs = devices.firstOrNull { it.code == c }?.hostOs?.let(OsKind::of)
                 app.startSession(
                     c,
                     viewOnly = mon,
                     pairing = it.filter(Char::isDigit),
                     monitorMode = mon,
-                    initialExtend = if (mon) nativeMonitorSpec() else null,
+                    initialExtend = if (mon) nativeMonitorSpec(knownOs) else null,
                 )
             },
         )

@@ -11,7 +11,7 @@ use tracing::{info, warn};
 
 use super::block::Blocker;
 use super::plan::{Plan, Step, Wants};
-use super::{HUB, Mode, device, fail, fail_extend, topology};
+use super::{HUB, Mode, device, fail, fail_extend_gen, topology};
 use crate::host::desktop;
 
 /// 有事的时候多久看一次（启用之后等它出来、改完设置之后看结果）
@@ -61,26 +61,29 @@ fn run() {
     let mut mode_set = false;
     loop {
         let now = Instant::now();
-        let (wants, extend_want, stopping) = {
+        let (wants, extend_want_gen, stopping) = {
             let w = HUB.wants.lock().unwrap();
-            let extend_want = if w.stopping {
+            let extend_want_gen = if w.stopping {
                 None
             } else {
-                w.extend_wanted(now)
+                w.extend_wanted_with_gen(now)
             };
             let wants = Wants {
                 privacy: w.privacy(now),
-                extend: extend_want.is_some(),
+                extend: extend_want_gen.is_some(),
                 sessions: w.sessions(now),
             };
-            (wants, extend_want, w.stopping)
+            (wants, extend_want_gen, w.stopping)
         };
         // 要退出了：什么都不要了，恢复原样
         let wants = if stopping { Wants::default() } else { wants };
-        let extend_want = if stopping || wants.privacy {
-            None
+        let (extend_gen, extend_want) = if stopping || wants.privacy {
+            (None, None)
         } else {
-            extend_want
+            match extend_want_gen {
+                Some((g, spec)) => (Some(g), Some(spec)),
+                None => (None, None),
+            }
         };
         if extend_want.is_none() {
             extend_failures = 0;
@@ -140,6 +143,7 @@ fn run() {
             Step::Idle => {
                 busy = false;
                 failures = 0;
+                extend_failures = 0;
                 if facts.virtual_active && !mode_set {
                     let can_bounce = extend_want.is_some() && bounced_spec != extend_want;
                     match topology::apply_mode(target_mode, !can_bounce) {
@@ -158,19 +162,26 @@ fn run() {
                                 bounced_spec = Some(spec);
                                 if let Err(we) = device::write_settings(target_mode) {
                                     warn!("{we:#}");
-                                }
-                                match device::set_enabled(false) {
-                                    Ok(()) => {
-                                        enabled_at = None;
-                                        busy = true;
-                                        bump();
+                                    fail_extend_gen(extend_gen, crate::host::capture::wire_detail(&we));
+                                } else {
+                                    match device::set_enabled(false) {
+                                        Ok(()) => {
+                                            enabled_at = None;
+                                            busy = true;
+                                            bump();
+                                        }
+                                        Err(de) => {
+                                            warn!("{de:#}");
+                                            fail_extend_gen(
+                                                extend_gen,
+                                                crate::host::capture::wire_detail(&de),
+                                            );
+                                        }
                                     }
-                                    Err(de) => {
-                                        warn!("{de:#}");
-                                        mode_set = true;
-                                        applied_mode = Some(target_mode);
-                                    }
                                 }
+                            } else if extend_want.is_some() {
+                                warn!("{e:#}");
+                                fail_extend_gen(extend_gen, crate::host::capture::wire_detail(&e));
                             } else {
                                 info!("{e:#}");
                                 mode_set = true;
@@ -189,7 +200,7 @@ fn run() {
                     if wants.privacy {
                         fail("the virtual display didn't show up".into());
                     } else if wants.extend {
-                        fail_extend("the virtual display didn't show up".into());
+                        fail_extend_gen(extend_gen, "the virtual display didn't show up".into());
                     }
                 }
             }
@@ -210,7 +221,7 @@ fn run() {
                         if wants.privacy {
                             fail(crate::host::capture::wire_detail(&e));
                         } else if wants.extend {
-                            fail_extend(crate::host::capture::wire_detail(&e));
+                            fail_extend_gen(extend_gen, crate::host::capture::wire_detail(&e));
                         }
                     }
                 }
@@ -235,19 +246,30 @@ fn run() {
             Step::Extend => {
                 info!("attaching the virtual display as an extended monitor");
                 extend_failures += 1;
-                match topology::extend() {
-                    Ok(()) => {
-                        extend_failures = 0;
-                        mode_set = false;
-                        applied_mode = None;
-                        bump();
-                    }
-                    Err(e) => {
-                        warn!("{e:#}");
-                        if extend_failures >= MAX_FAILURES {
-                            fail_extend(crate::host::capture::wire_detail(&e));
-                        }
-                    }
+                let r = topology::extend();
+                if r.is_ok() {
+                    mode_set = false;
+                    applied_mode = None;
+                    bump();
+                }
+                if let Err(e) = &r {
+                    warn!("{e:#}");
+                }
+                // 与 Step::Isolate 一致：即使 SetDisplayConfig 返回 Ok，若下一轮虚拟显示器仍未留在桌面上，
+                // 连续超过 MAX_FAILURES 次后放弃并汇报失败，避免每 500ms 无限重试（extend_failures 在 Step::Idle 清零）
+                let give_up = match &r {
+                    Err(_) => extend_failures >= MAX_FAILURES,
+                    Ok(()) => extend_failures > MAX_FAILURES,
+                };
+                if give_up {
+                    info!("displays: {}", topology::describe());
+                    fail_extend_gen(
+                        extend_gen,
+                        match r {
+                            Err(e) => crate::host::capture::wire_detail(&e),
+                            Ok(()) => "Windows keeps detaching the virtual display".into(),
+                        },
+                    );
                 }
             }
             Step::Isolate => {
@@ -324,7 +346,9 @@ fn run() {
                 }
             }
             let next_extend = match (extend_want, extend_ready_name) {
-                (Some(spec), Some(name)) => Some((spec, name)),
+                (Some(spec), Some(name)) if w.extend_wanted(now) == Some(spec) => {
+                    Some((spec, name))
+                }
                 _ => None,
             };
             if w.extend_active != next_extend {

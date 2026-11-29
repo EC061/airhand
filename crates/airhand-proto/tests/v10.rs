@@ -83,7 +83,7 @@ fn signal_and_handshake_layout() {
         },
         "8701625043615785181e190fa0190438f500f580f5",
     );
-    // 扩展虚拟显示器：开启时写出（privacy 为 false 时占位 null）
+    // 扩展虚拟显示器：开启时写出（privacy 为 false，编码为 CBOR false = 0xf4）
     golden(
         ControllerIntro {
             version: SESSION_VERSION,

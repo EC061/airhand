@@ -381,7 +381,7 @@ pub(super) fn isolate() -> Result<()> {
 /// 再退回 `SDC_TOPOLOGY_SUPPLIED`
 pub(super) fn extend() -> Result<()> {
     let cfg = query(QDC_ALL_PATHS)?;
-    let mut displays = Displays::default();
+    let mut displays = Displays::new();
     let mut chosen: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
     let mut sources: HashSet<Target> = HashSet::new();
     let mut targets: HashSet<Target> = HashSet::new();
@@ -445,13 +445,10 @@ pub(super) fn extend() -> Result<()> {
             SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
         )
     };
-    if r == 0 {
+    if r == 0 && virtual_source().is_some() {
         return Ok(());
     }
-    let ext = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
-    if ext == 0 {
-        return Ok(());
-    }
+    // 优先只提供显式路径（不改物理显示器原有拓扑），再退回系统原生的 SDC_TOPOLOGY_EXTEND
     for q in &mut chosen {
         q.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
         q.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
@@ -463,9 +460,14 @@ pub(super) fn extend() -> Result<()> {
             SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES,
         )
     };
+    if again == 0 && virtual_source().is_some() {
+        return Ok(());
+    }
+    let ext = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
     ensure!(
-        again == 0,
-        "SetDisplayConfig(extend) failed ({r}, extend={ext}, supplied={again})"
+        ext == 0 && virtual_source().is_some(),
+        "SetDisplayConfig(extend) failed ({r}, supplied={again}, extend={ext}, active={})",
+        virtual_source().is_some()
     );
     Ok(())
 }

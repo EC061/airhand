@@ -754,13 +754,10 @@ test("扩展虚拟副屏：对方说了可用才能开；开着时重连在连�
   assert.equal(s.extendDisplay, "DP-1");
   assert.deepEqual(plain(s.extendWanted), spec);
 
-  // 断线重连：在连接选项里带上期望的规格
+  // 断线重连：在连接选项里带上期望的规格；重连后收到对方直接报告 on 保持 extendWanted
   await s.start();
   assert.deepEqual(plain(opts.extend), spec);
   assert.equal(s.extendState, null);
-
-  // 即使对方在 confirmed 之前先发了一个临时的 off，随后 starting/on 会恢复 extendWanted，第二次重连仍带 extend
-  h.event({ type: "extend", state: "off", display: null, detail: null });
   h.event({ type: "extend", state: "on", display: "DUMMY1", detail: null });
   assert.deepEqual(plain(s.extendWanted), spec);
   await s.start();
@@ -770,6 +767,12 @@ test("扩展虚拟副屏：对方说了可用才能开；开着时重连在连�
   h.event({ type: "extend", state: "failed", display: null, detail: "no free CRTC" });
   assert.equal(s.extendWanted, null);
   assert.equal(s.extendDetail, "no free CRTC");
+  await s.start();
+  assert.equal(opts.extend, undefined);
+
+  // 被动观察到其他控制端开启扩展副屏时，不写入本会话的 extendWanted，避免重连劫持对方规格
+  h.event({ type: "extend", state: "on", display: "DUMMY1", detail: null });
+  assert.equal(s.extendWanted, null);
   await s.start();
   assert.equal(opts.extend, undefined);
 });

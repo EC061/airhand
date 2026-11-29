@@ -185,6 +185,8 @@ export class RemoteSession {
   extendSpec: VirtualDisplaySpec = { width: 1920, height: 1200, hz: 60, hidpi: false };
   /** 期望开启的扩展副屏规格：重连时带上 */
   extendWanted: VirtualDisplaySpec | null = null;
+  /** 本会话主动开启/调整了扩展副屏，就绪后把 wantName 同步切换到该副屏 */
+  private extendAutoSwitch = false;
   /** 对方复制的文件（网页版：等用户点下载，见 files.ts）；没有时为 null */
   remoteFiles: { clip: number; items: FileEntry[] } | null = null;
   /** 正在把对方复制的文件取下来：已经取了多少、一共多少（字节） */
@@ -431,6 +433,7 @@ export class RemoteSession {
     this.extendState = null;
     this.extendDisplay = null;
     this.extendDetail = null;
+    this.extendAutoSwitch = this.extendWanted !== null;
     this.attemptAt = performance.now();
     let info;
     // 开始时的画质、要不要声音、看哪几个显示器在端到端握手里就告诉对方：它一开始就按这个建编码器，
@@ -697,8 +700,15 @@ export class RemoteSession {
         this.extendState = ev.state;
         this.extendDisplay = ev.display;
         this.extendDetail = ev.detail;
-        // 与防窥模式一致，跟着对方说的变：开启 / 启动中记着当前规格供断线重连携带
-        this.extendWanted = ev.state === "on" || ev.state === "starting" ? this.extendSpec : null;
+        // 仅清理本会话曾经发起的扩展期望：被动观察到的其他控制端扩展状态不写入 extendWanted，避免重连时劫持对方规格
+        if (ev.state !== "on" && ev.state !== "starting") {
+          this.extendWanted = null;
+          this.extendAutoSwitch = false;
+        } else if (ev.state === "on" && ev.display && this.extendAutoSwitch) {
+          this.wantName = ev.display;
+          this.extendAutoSwitch = false;
+          this.updateView(true);
+        }
         break;
       case "clipboardFiles":
         this.remoteFiles = { clip: ev.clip, items: ev.items };
@@ -1294,6 +1304,7 @@ export class RemoteSession {
   setExtend(spec: VirtualDisplaySpec | null) {
     if (spec) this.extendSpec = spec;
     this.extendWanted = spec;
+    this.extendAutoSwitch = spec !== null;
     if (this.sid !== null && this.extendState !== null && this.extendState !== "unavailable" && this.extendState !== "notAllowed") {
       this.command({ cmd: "extend", sid: this.sid, spec });
       this.extendState = spec ? "starting" : "off";
@@ -1429,6 +1440,7 @@ export class RemoteSession {
     if (d && this.isPopped(index)) this.dockDisplay(index);
     if (!d || (!this.allDisplays && this.wantName === d.name && this.currentDisplay === index)) return;
     this.releaseAll();
+    this.extendAutoSwitch = false;
     this.allDisplays = false;
     this.wantName = d.name;
     this.updateView(true);
@@ -1444,6 +1456,7 @@ export class RemoteSession {
   setAllDisplays(on: boolean) {
     if (this.allDisplays === on) return;
     this.releaseAll();
+    this.extendAutoSwitch = false;
     this.allDisplays = on;
     this.updateView(true);
     this.emit();

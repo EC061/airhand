@@ -242,8 +242,13 @@ struct Desktop {
     privacy_at_start: bool,
     /// 控制端在握手里要了扩展虚拟显示器：确认了握手才打开
     extend_at_start: Option<VirtualDisplaySpec>,
+    /// 握手时控制端请求的初始视图（用于扩展副屏不可用/失败/取消时恢复正常画面，并保留 max_short）
+    initial_view: Vec<StreamView>,
     /// 本会话请求开启/调整了扩展副屏，就绪后自动把第 0 路切换到这块副屏
     extend_auto_switch: bool,
+    /// 专用无线副屏会话（握手时带 `extend` 且未指定 `view`）：只允许采集扩展虚拟显示器，
+    /// 绝不回退到宿主机物理主屏（哪怕驱动重载、macOS 改分辨率重建、或副屏被关闭/失败）
+    extend_only: bool,
     /// 会话期间不熄屏、不睡眠
     _awake: Option<Awake>,
     /// macOS：远程控制期间暂停 AWDL（见 `crate::awdl`），控制端确认了握手才拿
@@ -353,7 +358,9 @@ impl Desktop {
             extend_sent: None,
             privacy_at_start: false,
             extend_at_start: None,
+            initial_view: Vec::new(),
             extend_auto_switch: false,
+            extend_only: false,
             _awake: None,
             #[cfg(target_os = "macos")]
             _wifi: None,
@@ -410,45 +417,112 @@ impl Desktop {
         Ok(())
     }
 
-    /// 本会话请求开启/调整了扩展副屏后，当它出现在显示器列表中时自动将第 0 路切换到这块副屏
+    /// 如果会话开始时因为等待扩展副屏而暂空了 `view`，但扩展副屏失败 / 不可用 / 被取消，则恢复初始视图避免永久黑屏
+    async fn ensure_non_empty_view(&mut self) -> Result<()> {
+        if !self.view.is_empty() || self.displays.is_empty() {
+            return Ok(());
+        }
+        let next = resolve_view(&self.initial_view, self.displays.len(), MAX_STREAMS);
+        if self.apply_view(next).await {
+            self.out.send(&self.displays_msg())?;
+        }
+        Ok(())
+    }
+
+    /// 本会话请求开启/调整了扩展副屏（或处于专用无线副屏模式）时，将第 0 路对齐到这块副屏
     async fn maybe_switch_to_extend(&mut self) -> Result<()> {
-        if !self.extend_auto_switch {
+        if !self.extend_auto_switch && !self.extend_only {
             return Ok(());
         }
         let Some(status) = self.screens.extend() else {
             self.extend_auto_switch = false;
+            if self.extend_only {
+                if self.apply_view(Vec::new()).await {
+                    self.out.send(&self.displays_msg())?;
+                }
+            } else {
+                self.ensure_non_empty_view().await?;
+            }
             return Ok(());
         };
         if status.state != ExtendState::On {
+            if self.extend_only {
+                // 专用无线副屏模式在副屏重载/关闭/失败期间立即停止采集，绝不回退到物理主屏
+                if !self.view.is_empty() && self.apply_view(Vec::new()).await {
+                    self.out.send(&self.displays_msg())?;
+                }
+                if matches!(
+                    status.state,
+                    ExtendState::Failed
+                        | ExtendState::Unavailable
+                        | ExtendState::NotAllowed
+                        | ExtendState::Off
+                ) {
+                    self.extend_auto_switch = false;
+                }
+                return Ok(());
+            }
             if matches!(
                 status.state,
-                ExtendState::Failed | ExtendState::Unavailable | ExtendState::NotAllowed
+                ExtendState::Failed
+                    | ExtendState::Unavailable
+                    | ExtendState::NotAllowed
+                    | ExtendState::Off
             ) {
                 self.extend_auto_switch = false;
+                self.ensure_non_empty_view().await?;
             }
             return Ok(());
         }
         let Some(target_name) = status.display else {
             return Ok(());
         };
+        // 专用无线副屏模式且已在看该副屏（非主动切换请求）：无需重复切流
+        if !self.extend_auto_switch
+            && let Some(first) = self.view.first()
+            && self
+                .displays
+                .get(first.display as usize)
+                .is_some_and(|d| d.name == target_name)
+        {
+            return Ok(());
+        }
+        let mut displays_changed = false;
+        let mut base_view = self.view.clone();
         if !self.displays.iter().any(|d| d.name == target_name) {
             let now = tokio::task::spawn_blocking(capture::displays)
                 .await
                 .unwrap_or_default();
             if !now.is_empty() && now != self.displays {
+                // 先按旧列表->新列表映射已有流（避免流 1+ 的索引错位），再替换 self.displays
+                base_view = if self.view.is_empty() || self.extend_only {
+                    Vec::new()
+                } else {
+                    follow_view(&self.displays, &self.view, &now, None)
+                };
                 self.displays = now;
+                displays_changed = true;
             }
         }
         let Some(idx) = self.displays.iter().position(|d| d.name == target_name) else {
+            if self.extend_only && !self.view.is_empty() {
+                self.apply_view(Vec::new()).await;
+                self.out.send(&self.displays_msg())?;
+            } else if displays_changed {
+                self.out.send(&self.displays_msg())?;
+            }
             return Ok(());
         };
         let target = idx as u8;
-        let max_short = self.view.first().map_or(0, |v| v.max_short);
+        let max_short = base_view
+            .first()
+            .or_else(|| self.initial_view.first())
+            .map_or(0, |v| v.max_short);
         let mut requested = vec![StreamView {
             display: target,
             max_short,
         }];
-        for v in self.view.iter().skip(1) {
+        for v in base_view.iter().skip(1) {
             if v.display != target {
                 requested.push(*v);
             }
@@ -456,7 +530,7 @@ impl Desktop {
         let next = resolve_view(&requested, self.displays.len(), MAX_STREAMS);
         self.extend_auto_switch = false;
         let moved = self.apply_view(next).await;
-        if moved {
+        if moved || displays_changed {
             self.out.send(&self.displays_msg())?;
         } else if let Some(Some(p)) = self.pipelines.first() {
             // 已经在看这块副屏（例如副屏刚改完分辨率）：马上补一个关键帧
@@ -655,8 +729,10 @@ impl Platform for Desktop {
             displays = wait_for_displays(WAKE_WAIT).await;
         }
         self.displays = displays;
-        // 若控制端在握手里直接请求了扩展副屏（无线副屏模式），先不采集主显示器画面：等确认握手并建好副屏后再直接采集副屏
-        let view = if start.extend.is_some() {
+        self.initial_view = start.view.clone();
+        // 握手时带 extend 且未指定 view：专用无线副屏模式，始终只采集扩展虚拟显示器、绝不回退到物理主屏
+        self.extend_only = start.extend.is_some() && start.view.is_empty();
+        let view = if self.extend_only {
             Vec::new()
         } else {
             resolve_view(&start.view, self.displays.len(), MAX_STREAMS)
@@ -762,6 +838,7 @@ impl Platform for Desktop {
             }
             Request::View(view) => {
                 self.extend_auto_switch = false;
+                self.extend_only = false;
                 let view = resolve_view(&view, self.displays.len(), MAX_STREAMS);
                 if view != self.view && self.apply_view(view).await {
                     self.out.send(&self.displays_msg())?;
@@ -781,13 +858,21 @@ impl Platform for Desktop {
                 // 请求都在控制端的确认之后，只是可能比 `confirmed` 先处理：打开防窥的会话一定要算数，
                 // 它结束了才会退出防窥（见 ending）
                 self.presence.confirmed(self.session_id);
+                self.privacy_at_start = false;
                 self.screens.set_privacy(on);
             }
             Request::Extend(spec) => {
                 self.presence.confirmed(self.session_id);
+                self.extend_at_start = None;
                 self.extend_auto_switch = spec.is_some();
                 self.screens.set_extend(spec);
+                // 即使有效状态未变（例如重复请求同规格、防窥期间、非 owner 关掉），也强制回一条状态避免控制端 UI 卡在 Starting
+                self.extend_sent = None;
                 self.send_extend()?;
+                if spec.is_none() {
+                    self.extend_only = false;
+                    self.ensure_non_empty_view().await?;
+                }
                 self.maybe_switch_to_extend().await?;
             }
             Request::Mic(enabled) => {
@@ -878,13 +963,34 @@ impl Platform for Desktop {
                 .unwrap_or_default();
                 // 列不出来（例如切换显示模式的瞬间）时保留原来的列表
                 if !now.is_empty() && now != self.displays {
-                    let mut next = if self.extend_auto_switch && self.view.is_empty() {
-                        // 无线副屏模式正在等待副屏就绪：不要在等待间隙把主显示器画面推给控制端
+                    let mut next = if self.extend_only {
+                        // 专用无线副屏模式：只跟扩展虚拟显示器走，副屏重载/消失时停采而不回退到物理主屏
+                        if let Some(status) = self.screens.extend()
+                            && status.state == ExtendState::On
+                            && let Some(target_name) = status.display
+                            && let Some(idx) = now.iter().position(|d| d.name == target_name)
+                        {
+                            let max_short = self
+                                .view
+                                .first()
+                                .or_else(|| self.initial_view.first())
+                                .map_or(0, |v| v.max_short);
+                            self.extend_auto_switch = false;
+                            vec![StreamView {
+                                display: idx as u8,
+                                max_short,
+                            }]
+                        } else {
+                            Vec::new()
+                        }
+                    } else if self.extend_auto_switch && self.view.is_empty() {
+                        // 等待副屏就绪：不要在等待间隙把主显示器画面推给控制端
                         Vec::new()
                     } else {
                         follow_view(&self.displays, &self.view, &now, fill_in.as_deref())
                     };
-                    if self.extend_auto_switch
+                    if !self.extend_only
+                        && self.extend_auto_switch
                         && let Some(status) = self.screens.extend()
                         && status.state == ExtendState::On
                         && let Some(target_name) = status.display

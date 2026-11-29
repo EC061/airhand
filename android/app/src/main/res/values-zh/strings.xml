@@ -582,5 +582,7 @@
     <string name="monitor_setting_up_hint">正在等待对方电脑挂载虚拟显示器并输出首帧画面</string>
     <string name="monitor_unavailable_title">无法使用无线副屏</string>
     <string name="monitor_stopped">对方电脑已关闭扩展虚拟副屏</string>
+    <string name="monitor_unsupported_host">对方设备不支持扩展虚拟副屏（请更新对方电脑上的 Airhand）</string>
+    <string name="monitor_retry_1080p">改用 1080p 60 Hz</string>
     <string name="monitor_disconnect_text">断开与“%1$s”的无线副屏并移除虚拟显示器？</string>
 </resources>

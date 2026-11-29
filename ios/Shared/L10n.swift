@@ -313,7 +313,7 @@ enum L {
         "extend_on": "Active on %@ (%d×%d)",
         "extend_failed": "Couldn't start extended display (%@)",
         "extend_unavailable_windows": "Not available on the remote computer: Airhand needs to be installed for all users with the virtual display driver",
-        "extend_unavailable_mac": "Not available on this Mac",
+        "extend_unavailable_mac": "Not available on the remote Mac",
         "extend_unavailable_linux": "Not available on the remote Linux computer: no free X11 RandR output/CRTC was found",
         "extend_not_allowed": "The remote computer's settings don't allow extended virtual displays (extend_display in config.toml)",
         "extend_swap_orientation": "Rotate 90°",

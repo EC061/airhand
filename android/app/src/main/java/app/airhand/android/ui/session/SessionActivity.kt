@@ -207,8 +207,22 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         finish()
     }
 
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val cur = app.session.value
+        if (cur != null && cur !== session) {
+            recreate()
+        }
+    }
+
     override fun onStart() {
         super.onStart()
+        val cur = app.session.value
+        if (cur != null && cur !== session) {
+            recreate()
+            return
+        }
         session?.setBackground(false)
     }
 
@@ -261,14 +275,27 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         keyboardOpen.value = !keyboardOpen.value
     }
 
-    /** 按目标帧率请求对应的窗口刷新率与显示模式，并同步给 SurfaceFlinger */
+    /** 高帧率（>60 fps）时请求对应的窗口刷新率与显示模式；≤60 fps 时交还系统默认，避免电视切 30 Hz 或手机降刷 */
     private fun applyDisplayRefreshRate(fps: Int) {
-        val target = fps.coerceIn(30, 120).toFloat()
         if (::view.isInitialized) view.setTargetFps(fps)
+        if (AirhandApp.isTv(this)) return
         runCatching {
-            val d = currentDisplay(this)
             val lp = window.attributes
             var changed = false
+            if (fps <= 60) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && lp.preferredDisplayModeId != 0) {
+                    lp.preferredDisplayModeId = 0
+                    changed = true
+                }
+                if (lp.preferredRefreshRate != 0f) {
+                    lp.preferredRefreshRate = 0f
+                    changed = true
+                }
+                if (changed) window.attributes = lp
+                return@runCatching
+            }
+            val target = fps.coerceIn(60, 120).toFloat()
+            val d = currentDisplay(this)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && d != null) {
                 val cur = d.mode
                 val sameSize = d.supportedModes.filter {

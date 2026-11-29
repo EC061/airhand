@@ -135,6 +135,8 @@ struct Wanted {
     extend_requests: HashMap<u64, VirtualDisplaySpec>,
     /// 当前生效的扩展规格由哪个会话设定（最近设置的优先）
     extend_owner: Option<u64>,
+    /// 扩展请求代数：管理线程失败时仅清理同一代请求，避免慢失败覆盖更新的控制端请求
+    extend_gen: u64,
     /// 请求扩展虚拟显示器的控制端意外断线后短暂保留（等重连），正常断开时由 [`release_extend`] 立即清除
     extend_linger: Option<(Instant, VirtualDisplaySpec)>,
     /// 管理线程报告的当前已就绪扩展虚拟显示器（规格、显示器名）
@@ -181,6 +183,11 @@ impl Wanted {
         }
         self.extend_linger
             .and_then(|(until, spec)| (now < until).then_some(spec))
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    fn extend_wanted_with_gen(&self, now: Instant) -> Option<(u64, VirtualDisplaySpec)> {
+        self.extend_wanted(now).map(|spec| (self.extend_gen, spec))
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -312,16 +319,22 @@ fn fail(detail: String) {
     publish(&w);
 }
 
-/// 扩展虚拟显示器没能打开或调整（由管理线程调用）：清掉当前请求者的请求，告诉控制端原因
-fn fail_extend(detail: String) {
+/// 扩展虚拟显示器没能打开或调整（由管理线程调用）：仅在请求代数匹配时清掉当前请求者的请求并汇报原因
+fn fail_extend_gen(expected_gen: Option<u64>, detail: String) {
     tracing::warn!("extended virtual display failed: {detail}");
     let mut w = HUB.wants.lock().unwrap();
+    if let Some(g) = expected_gen
+        && w.extend_gen != g
+    {
+        return;
+    }
     if let Some(owner) = w.extend_owner.take() {
         w.extend_requests.remove(&owner);
         w.extend_owner = w.extend_requests.keys().min().copied();
     } else {
         w.extend_requests.clear();
     }
+    w.extend_gen = w.extend_gen.wrapping_add(1);
     w.extend_linger = None;
     w.extend_active = None;
     w.extend_failed = Some(detail);
@@ -383,6 +396,13 @@ impl Lease {
         w.linger = None;
         if on {
             w.holders.insert(self.session_id);
+            // 防窥优先于扩展副屏：清掉所有扩展请求，避免退出防窥时意外复活旧的扩展副屏
+            if !w.extend_requests.is_empty() || w.extend_linger.is_some() {
+                w.extend_requests.clear();
+                w.extend_owner = None;
+                w.extend_linger = None;
+                w.extend_gen = w.extend_gen.wrapping_add(1);
+            }
         } else {
             w.holders.clear();
         }
@@ -402,11 +422,17 @@ impl Lease {
             return;
         }
         w.extend_failed = None;
-        w.extend_linger = None;
         match spec.map(VirtualDisplaySpec::sanitized) {
             Some(spec) => {
+                if w.privacy(Instant::now()) {
+                    w.extend_failed = Some("privacy mode is active".into());
+                    publish(&w);
+                    return;
+                }
+                w.extend_linger = None;
                 w.extend_requests.insert(self.session_id, spec);
                 w.extend_owner = Some(self.session_id);
+                w.extend_gen = w.extend_gen.wrapping_add(1);
                 #[cfg(target_os = "linux")]
                 if !w.running {
                     w.running = true;
@@ -423,9 +449,15 @@ impl Lease {
                 );
             }
             None => {
-                w.extend_requests.remove(&self.session_id);
+                let removed = w.extend_requests.remove(&self.session_id).is_some();
                 if w.extend_owner == Some(self.session_id) {
                     w.extend_owner = w.extend_requests.keys().min().copied();
+                }
+                if w.extend_requests.is_empty() {
+                    w.extend_linger = None;
+                }
+                if removed {
+                    w.extend_gen = w.extend_gen.wrapping_add(1);
                 }
                 tracing::info!(
                     session_id = self.session_id,
