@@ -159,7 +159,7 @@ Windows 上这些都运行在系统服务里（见 [Windows 服务](#windows-服
 | 屏幕采集 | DXGI Desktop Duplication | ScreenCaptureKit | MIT-SHM 共享内存 + DAMAGE 变化通知，RandR 多显示器 | MediaProjection（虚拟显示器直接输出到编码器） |
 | 光标形状 | DXGI | NSCursor | XFIXES | — |
 | 光标画进画面（游戏模式） | 桌面复制的硬件光标，只读回光标那一块叠上去（显卡上的画面） | ScreenCaptureKit 的 `showsCursor` | XFIXES 光标图像 + 定时查询指针位置 | — |
-| 视频编码 | Media Foundation 硬件编码，OpenH264 兜底 | VideoToolbox 硬件编码（H.264 / HEVC），OpenH264 兜底 | OpenH264 | MediaCodec（优先硬件编码器） |
+| 视频编码 | Media Foundation 硬件编码，OpenH264 兜底 | VideoToolbox 硬件编码（H.264 / HEVC），OpenH264 兜底 | GStreamer VA-API / NVENC 硬件编码（H.264 / HEVC / AV1），OpenH264 兜底 | MediaCodec（优先硬件编码器） |
 | 输入注入 | SendInput（扫描码；相对移动同真实鼠标） | CGEvent（虚拟键码；相对移动带移动量） | XTEST（evdev 物理键码；相对移动） | 无障碍服务（手势、系统操作、文字输入） |
 | 光标隐藏（自动模式改用相对移动） | DXGI + `GetCursorInfo`（拖动、缩放窗口时画进画面里的软件光标不算隐藏） | 检测不到（用游戏模式） | XFIXES（全透明光标） | — |
 | 声音采集 | WASAPI 环回 | ScreenCaptureKit（系统混音） | PulseAudio / PipeWire 的输出监视器 | AudioPlaybackCapture（Android 10+） |
@@ -207,7 +207,7 @@ Windows 上这些都运行在系统服务里（见 [Windows 服务](#windows-服
 | 采集 | 只在画面变化时产生帧（Windows 靠 DXGI，macOS 靠 ScreenCaptureKit，X11 靠 DAMAGE），静止的桌面几乎不占带宽。帧率按画面自己的时间戳节流（`client/src-tauri/src/host/pace.rs`，Android 同样），不按上一帧处理完的时刻，处理花的时间不会累积成延迟，也不会每隔一阵跳掉一帧 |
 | 静止后补画质 | 画面大面积变化（切换窗口、滚动）的那一帧只能分到大约一帧的码率，文字是糊的。画面停下来 200 ms 后把最后一帧再编几次，编码器只补残差，几帧之内就接近原画（补到编码器不再输出有意义的数据为止，最多 8 帧），之后就不再发帧 |
 | 预处理 | **GPU 零拷贝**：画面不离开显卡。Windows 把桌面复制的画面复制进自己的纹理，硬件编码器在同一个 D3D11 设备上用 `ID3D11VideoProcessor` 缩放、旋转、转成 NV12（BT.709 有限范围），`MFCreateDXGISurfaceBuffer` + `IMFDXGIDeviceManager` 直接交给硬件 MFT（只用和采集同一块显卡上的编码器）；macOS 让 ScreenCaptureKit 直接按编码尺寸输出 NV12，`CVPixelBuffer` 原样交给 VideoToolbox。省掉了读回、几十 MB 的拷贝、CPU 缩放和色彩转换（`client/src-tauri/src/host/encoder/mod.rs`）<br>**CPU 回退**（软件编码、显卡不支持或 Linux）：内存里的画面按需用 `fast_image_resize` 缩放（SIMD，按行分条并行处理），再用 `yuvutils-rs` 把 BGRA 转成 NV12/I420，缓冲区复用。 |
-| 编码 | **硬件优先**：Media Foundation 硬件编码器（NVENC / Quick Sync / AMF），支持 **AV1 / HEVC / H.264**，低延迟模式、无 B 帧、超长 GOP；macOS 上是 VideoToolbox（H.264 / HEVC，H.264 用低延迟码率控制）；没有硬件编码器时回退到 **OpenH264 屏幕内容模式**。格式按 **AV1 > HEVC > H.264** 的优先级，自动选用双方都支持（对方能编码、本机能解码）的里压缩率最高的 |
+| 编码 | **硬件优先**：Media Foundation 硬件编码器（NVENC / Quick Sync / AMF），支持 **AV1 / HEVC / H.264**，低延迟模式、无 B 帧、超长 GOP；macOS 上是 VideoToolbox（H.264 / HEVC，H.264 用低延迟码率控制）；Linux 上是基于 GStreamer 的 **VA-API / NVENC**（H.264 / HEVC / AV1）；没有硬件编码器时回退到 **OpenH264 屏幕内容模式**。格式按 **AV1 > HEVC > H.264** 的优先级，自动选用双方都支持（对方能编码、本机能解码）的里压缩率最高的 |
 | 码率控制 | 控制端每帧都回 ACK，被控端限制**在途字节**（≈ 码率 ×（基础 RTT + 50 ms）），网络慢时等待并**跳到最新一帧**，不会越积越卡；码率每次确认都按量到的排队时延和带宽调整（等前面的帧重传也算排队：丢包、被限速时马上降，延迟优先）。估计丢包率超过 10% 也降、超过 2% 时不再加 |
 | 传输 | QUIC + **BBR**；控制、画面使用独立的有界队列和 QUIC 流，声音走 QUIC 数据报，避免视频流内的丢包 / 背压阻塞其它流。画面每帧一条流（[帧流](#帧流与参考帧失效)），一帧丢了包不挡后面的帧。仍共享连接带宽；控制台最后一段（桌面版在本机）仍是单条 WebSocket。打得通[直连](#直连)、并且它不比中转慢时，画面和声音走直连，不经过服务器 |
 | 丢包恢复 | QUIC 重传。持续缺帧时被控端按每路的 `Lost` 反馈放弃过时帧，从已交付的长期参考帧恢复，或发送关键帧。 |
@@ -309,7 +309,7 @@ Windows 上这些都运行在系统服务里（见 [Windows 服务](#windows-服
 ## 磁盘上的文件
 
 - Airhand 要保存的东西（设置、本机的控制码、我的设备）都在一个 `config.toml` 里（见[配置文件](usage.zh-CN.md#配置文件)）。日志从不写文件：写到 stderr，Windows 服务写到 `OutputDebugString`
-- 被控端模式**不创建 WebView**。在 Mac 上主动接收文件时，临时目录和恢复记录只用于未完成的传输
+- 控制台没打开时**不创建 WebView**（被控端用不到它）。在 Mac 上主动接收文件时，临时目录和恢复记录只用于未完成的传输
 - 单实例锁用的是内核对象而不是锁文件：Windows 是命名互斥量，Linux 是抽象命名空间的 Unix 套接字，macOS 是登记在 bootstrap 服务里的 Mach 端口名
 - 控制台的 WebView 需要数据目录：放在临时目录下的随机子目录，开启隐私模式（不保存 Cookie 和缓存），关闭窗口或退出程序时删除；进程被强制结束时，下次启动会清理残留。macOS 的 WKWebView 不需要数据目录，隐私模式下不保存网页数据
 - macOS 上还有几样东西不在 Airhand 的目录里，是系统记着的、或者系统框架以 Airhand 的名义建的：登录时自动启动（系统的登录项）、“屏幕与系统录音”“辅助功能”等权限记录、WebKit 和 Metal 在系统临时 / 缓存目录里建的几个目录（大多是空的）、用户挪动或关掉菜单栏图标时系统记下的设置（`~/Library/Preferences/app.airhand.client.plist`，Airhand 自己不用）。完整的清单和卸载时怎么一起清掉见[卸载 → macOS](usage.zh-CN.md#macos)

@@ -1,0 +1,59 @@
+name: Linux check
+
+on:
+  pull_request:
+    paths:
+      - "client/src-tauri/**"
+      - ".github/workflows/check.yml"
+      - ".github/workflows/release.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-check-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux-client:
+    name: Linux client (Debian 12)
+    runs-on: ubuntu-24.04
+    container: debian:bookworm
+    timeout-minutes: 45
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential cmake pkg-config nasm \
+            libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libpulse-dev libpipewire-0.3-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting of changed Rust files
+        run: |
+          base="origin/${GITHUB_BASE_REF}"
+          mapfile -t files < <(git diff --name-only --diff-filter=ACMR "${base}...HEAD" -- 'client/src-tauri/**/*.rs')
+          if [ "${#files[@]}" -gt 0 ]; then
+            rustfmt --edition 2024 --check "${files[@]}"
+          fi
+
+      - name: Run client unit tests
+        working-directory: client/src-tauri
+        run: cargo test --locked --lib -- --nocapture

@@ -145,6 +145,29 @@ export interface AppInfo {
   configPath?: string | null;
 }
 
+/** 中转服务器的设置（桌面版，与 Rust 的 config::ServerConfig 对应） */
+export interface ServerConfig {
+  /** 现在用的服务器地址 host:port */
+  server: string;
+  /** 固定的证书指纹（64 位小写十六进制）；"" = 不固定，第一次连接时记住服务器的证书 */
+  fingerprint: string;
+  /** 没有固定指纹时，第一次连上这个服务器时记住的证书指纹（还没连上过时为 null） */
+  remembered: string | null;
+  /** 编译进程序的地址和指纹（恢复默认用） */
+  defaultServer: string;
+  defaultFingerprint: string;
+}
+
+/** 桌面版：在控制台里改中转服务器的设置（网页版的服务器由部署时的环境变量决定，不能在页面里改） */
+export interface ServerSettings {
+  get(): Promise<ServerConfig>;
+  /**
+   * 保存（写进 config.toml），本机的被控端和控制台马上用新的设置重新连接：和控制台之间的连接会断开一下，
+   * 会话自己重试。返回换好之后的设置
+   */
+  set(server: string, fingerprint: string): Promise<ServerConfig>;
+}
+
 /** 更新通道（与 Rust 的 update::Channel 对应）：正式版（默认）/ 也升级到预发布版（-rc.N） */
 export type UpdateChannel = "stable" | "prerelease";
 
@@ -444,8 +467,6 @@ export interface Backend {
   command(c: Command): Promise<void>;
   /** 读取本机剪贴板文本（用于"作为按键输入"） */
   localClipboardText(): Promise<string>;
-  /** 切换到被控端（只有桌面版） */
-  switchToHost(): Promise<void>;
   /** 切换界面语言（桌面版同时作用于托盘菜单） */
   setLanguage(lang: Lang): Promise<void>;
   /** 语言被切换（包括在托盘菜单里切换） */
@@ -491,6 +512,8 @@ export interface Backend {
   readonly frame: WindowFrame | null;
   /** 自动更新（只有桌面版；网页控制台随 Docker 镜像更新） */
   readonly updates?: Updates;
+  /** 改中转服务器的设置（只有桌面版） */
+  readonly serverSettings?: ServerSettings;
 }
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */
@@ -502,7 +525,7 @@ export interface WindowFrame {
   onResized(cb: () => void): () => void;
   /** 请求关闭：和点系统的关闭按钮、Alt+F4 一样，先经过 onCloseRequested */
   close(): Promise<void>;
-  /** 直接关闭，不再询问（关闭控制台 = 回到被控端模式） */
+  /** 直接关闭，不再询问（关闭控制台 = 断开所有会话；本机的被控端不受影响） */
   destroy(): Promise<void>;
   /** 用户要关闭窗口：回调返回 false 时先不关（界面询问之后再调用 destroy）。返回取消订阅的函数 */
   onCloseRequested(cb: () => boolean): () => void;

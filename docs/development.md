@@ -82,7 +82,8 @@ cargo test --lib clipfiles -- --ignored --test-threads=1
 ## Debugging tools
 
 ```bash
-# client/: debug build that starts straight in controller mode; AIRHAND_LOG sets the log level
+# client/: controller-only debug build: opens the console right away and doesn't start this computer's host
+# (so it doesn't fight the headless_host below over the same control code); AIRHAND_LOG sets the log level
 AIRHAND_DEV_CONTROLLER=1 AIRHAND_LOG=debug npm run tauri dev
 # client/: A/V sync measurement (the host plays a white flash + short beep; usage at the top of the script)
 node scripts/measure-avsync.mjs <control-code> [pairing-code]
@@ -140,6 +141,38 @@ cd ~/airhand && bash client/scripts/linux-test.sh
 - WSL2 uses NAT networking by default: Windows programs reach a server inside WSL through WSL's IP (`ip addr show eth0`), e.g. `AIRHAND_SERVER=172.30.x.x:4433`
 
 ## Conventions
+
+### PR titles
+
+PRs are squash-merged and the PR title becomes the commit title on main and the line in the release notes. Titles follow [Conventional Commits](https://www.conventionalcommits.org/), which `.github/workflows/pr-title.yml` checks, and are written in English where possible.
+
+```text
+type(scope): subject
+
+fix(macos): keep the picture sharp after closing the lid
+feat(android): copy crash logs from settings
+feat(android,ios): add a privacy mode switch
+feat(proto)!: bump SIGNAL_VERSION to 11
+ci: build all platforms when a tag is pushed
+```
+
+- **Type**: `feat` (new feature), `fix` (bug fix), `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `style`, `revert`
+- **Scope** (optional, several separated by commas):
+
+  | Scope | Area |
+  |---|---|
+  | `windows`, `macos`, `linux` | Desktop code specific to that OS (host or controller) |
+  | `android`, `ios` | The Android / iOS app |
+  | `client` | The desktop client in general (`client/`): UI, console, cross-platform host and controller code |
+  | `web` | Web console service (`web/`) |
+  | `server` | Relay server (`server/`) |
+  | `proto`, `link`, `mobile` | `crates/airhand-proto`, `crates/airhand-link`, `crates/airhand-mobile` |
+  | `clipboard`, `privacy`, `audio`, `video`, `input`, `update` | Features across platforms: clipboard and file copying, privacy mode, sound and microphone, capture / encoding / display, keyboard / mouse / touch, auto-update |
+  | `deps` | Dependency updates |
+
+- **Subject**: what changes for the user, not how; imperative, lowercase unless it starts with a name (`fix(windows): HDR capture …`), no trailing period
+- **Breaking changes** (e.g. a protocol version bump, which older builds can't talk to) add `!` before the colon
+- When merging someone else's PR, the title can be fixed before clicking *Squash and merge*; editing it re-runs the check
 
 ### Protocol versions
 

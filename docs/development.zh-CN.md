@@ -81,7 +81,8 @@ cargo test --lib clipfiles -- --ignored --test-threads=1
 ## 调试工具
 
 ```bash
-# client/：直接进入控制端的调试构建；AIRHAND_LOG 控制日志级别
+# client/：只当控制端的调试构建：直接打开控制台，不启动本机的被控端（免得和下面的 headless_host 抢同一个控制码）；
+# AIRHAND_LOG 控制日志级别
 AIRHAND_DEV_CONTROLLER=1 AIRHAND_LOG=debug npm run tauri dev
 # client/：音画同步实测（被控端播放闪白 + 短音，用法见脚本开头）
 node scripts/measure-avsync.mjs <控制码> [配对码]
@@ -139,6 +140,38 @@ cd ~/airhand && bash client/scripts/linux-test.sh
 - WSL2 默认是 NAT 网络：Windows 上的程序要通过 WSL 的 IP（`ip addr show eth0`）连 WSL 里的服务器，例如 `AIRHAND_SERVER=172.30.x.x:4433`
 
 ## 约定
+
+### PR 标题
+
+PR 用 squash 合并，PR 标题就是 main 上的提交标题，也是发布说明里的那一行。标题按 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 的格式写（`.github/workflows/pr-title.yml` 会检查），尽量用英文。
+
+```text
+type(scope): subject
+
+fix(macos): keep the picture sharp after closing the lid
+feat(android): copy crash logs from settings
+feat(android,ios): add a privacy mode switch
+feat(proto)!: bump SIGNAL_VERSION to 11
+ci: build all platforms when a tag is pushed
+```
+
+- **type**：`feat`（新功能）、`fix`（修复）、`perf`（性能）、`refactor`（重构）、`docs`、`test`、`build`、`ci`、`chore`、`style`、`revert`
+- **scope**（可省略，多个用逗号隔开）：
+
+  | scope | 范围 |
+  |---|---|
+  | `windows`、`macos`、`linux` | 只和这个系统有关的桌面端代码（被控端或控制端） |
+  | `android`、`ios` | Android / iOS 应用 |
+  | `client` | 桌面客户端整体（`client/`）：界面、控制台、跨平台的被控端和控制端代码 |
+  | `web` | 网页控制台服务（`web/`） |
+  | `server` | 中转服务器（`server/`） |
+  | `proto`、`link`、`mobile` | `crates/airhand-proto`、`crates/airhand-link`、`crates/airhand-mobile` |
+  | `clipboard`、`privacy`、`audio`、`video`、`input`、`update` | 跨平台的功能：剪贴板和复制文件、防窥模式、声音和麦克风、采集 / 编码 / 显示、键盘 / 鼠标 / 触控、自动更新 |
+  | `deps` | 依赖更新 |
+
+- **subject**：写用户能感觉到的变化，而不是怎么改的；用祈使句，除了以名称开头（`fix(windows): HDR capture …`）都用小写开头，结尾不加句号
+- **不兼容的改动**（比如升级协议版本，旧版本连不上）在冒号前加 `!`
+- 合并别人的 PR 时，可以在点 *Squash and merge* 之前先改标题；改了标题检查会重新运行
 
 ### 协议版本
 
