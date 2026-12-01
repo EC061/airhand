@@ -19,7 +19,7 @@ Airhand 是一个**高性能、低延迟**的远程桌面：画面用 GPU 硬件
 
 从采集到显示，每一环都为低延迟设计：
 
-- **硬件编解码**：被控端用 GPU 硬件编码（NVENC / Quick Sync / AMF、VideoToolbox、MediaCodec），低延迟模式、无 B 帧；控制端用 GPU 解码（WebCodecs / MediaCodec）。实测 4K 屏输出 1080p 时，硬件 AV1 编码每帧约 7 ms（RTX 显卡）
+- **硬件编解码**：被控端用 GPU 硬件编码（Windows Media Foundation NVENC / Quick Sync / AMF、macOS VideoToolbox、Linux GStreamer VA-API / NVENC、Android MediaCodec），低延迟模式、无 B 帧；控制端用 GPU 解码（WebCodecs / MediaCodec）。实测 4K 屏输出 1080p 时，硬件 AV1 编码每帧约 7 ms（RTX 显卡）
 - **最好的格式**：按 AV1 > HEVC > H.264 自动选用双方都支持的、压缩率最高的格式；缩放和颜色转换用 SIMD，缓冲区全部复用
 - **延迟不堆积**：被控端限制在途字节（≈ 码率 ×（RTT + 50 ms）），网络慢时跳到最新一帧；码率每次确认都按量到的排队时延和带宽调整，几百毫秒内降下来，恢复后逐步回升
 - **直连**：两端在中转之外打洞直连（同一个局域网、或者 NAT 不是对称型时），画面、声音不再绕道服务器；自动选延迟低的那条路，直连断了马上回到中转，会话不断
@@ -55,7 +55,7 @@ Airhand 是一个**高性能、低延迟**的远程桌面：画面用 GPU 硬件
 |---|:-:|:-:|---|
 | Windows 10 / 11 | ✅ | ✅ | 需要安装，为所有用户安装时被控端作为系统服务运行 |
 | macOS 13+ | ✅ | ✅ | 被控端需要“屏幕与系统录音”和“辅助功能”权限 |
-| Linux | ✅ | ✅ | 被控端只支持 X11 桌面，目前只有软件编码 |
+| Linux | ✅ | ✅ | 被控端只支持 X11 桌面，支持基于 GStreamer 的 VA-API / NVENC 硬件编码（自动回退 OpenH264） |
 | Android 7+ 手机 / 平板 | ✅ | ✅ | 开启无障碍服务后才能被操作，否则只能被看；控制端同一时间连一台 |
 | Android TV / Google TV | — | 只看画面 | 全部用遥控器操作 |
 | iOS / iPadOS 17+ | 只能被看 | ✅ | 共享本机用系统的屏幕广播；iOS 不允许别的应用操作本机 |

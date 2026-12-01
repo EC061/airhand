@@ -99,6 +99,43 @@ const KEEP_CHECK: Duration = if cfg!(test) {
     Duration::from_secs(3)
 };
 
+/// Linux 硬件编码器选择（`hw_encoder`，`config.toml` 可选，也可用环境变量 `AIRHAND_HW_ENCODER` 覆盖）。
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HwEncoderPref {
+    /// 自动：优先选正在驱动已连接显示器的那一侧显卡（VA-API / NVENC），缺失时按策略回退
+    #[default]
+    Auto,
+    /// 只使用 VA-API（Intel / AMD）
+    Vaapi,
+    /// 只使用 NVIDIA NVENC
+    Nvenc,
+    /// 禁用硬件编码，只使用 OpenH264 软件编码
+    Software,
+}
+
+#[cfg(target_os = "linux")]
+impl HwEncoderPref {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "vaapi" => Some(Self::Vaapi),
+            "nvenc" => Some(Self::Nvenc),
+            "software" | "cpu" | "off" => Some(Self::Software),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vaapi => "vaapi",
+            Self::Nvenc => "nvenc",
+            Self::Software => "software",
+        }
+    }
+}
+
 /// 进程启动时读到的配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -129,6 +166,12 @@ pub struct Settings {
     pub update_channel: crate::update::Channel,
     /// 自动检查更新（`check_updates`）。同上
     pub check_updates: bool,
+    /// Linux 硬件编码后端偏好（`hw_encoder`，模板里没有它：默认 `"auto"`）
+    #[cfg(target_os = "linux")]
+    pub hw_encoder: HwEncoderPref,
+    /// Linux VA-API 指定渲染节点路径（`vaapi_device`，例如 `"/dev/dri/renderD128"`，模板里没有它）
+    #[cfg(target_os = "linux")]
+    pub vaapi_device: Option<String>,
     /// 服务器分配的控制码和加密过的密钥（`[code]`），用 [`Settings::code`] 解开
     saved_code: Option<(i64, String)>,
 }
@@ -146,6 +189,10 @@ impl Default for Settings {
             pause_awdl: false,
             update_channel: crate::update::Channel::Stable,
             check_updates: true,
+            #[cfg(target_os = "linux")]
+            hw_encoder: HwEncoderPref::Auto,
+            #[cfg(target_os = "linux")]
+            vaapi_device: None,
             saved_code: None,
         }
     }
@@ -278,6 +325,20 @@ fn parse(text: &str) -> Result<Settings> {
         s.language = Lang::from_code(v);
         if s.language.is_none() {
             warn!("config.toml: unknown language {v:?}, following the system language");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(v) = doc.get("hw_encoder").and_then(|v| v.as_str()) {
+            match HwEncoderPref::parse(v) {
+                Some(p) => s.hw_encoder = p,
+                None => warn!("config.toml: unknown hw_encoder {v:?}, using auto"),
+            }
+        }
+        if let Some(v) = doc.get("vaapi_device").and_then(|v| v.as_str())
+            && !v.trim().is_empty()
+        {
+            s.vaapi_device = Some(v.trim().to_string());
         }
     }
     if let Some(t) = doc.get("code").and_then(|v| v.as_table_like()) {
@@ -754,6 +815,31 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if let Some(on) = old.get("check_updates").and_then(Item::as_bool) {
         put_check_updates(&mut doc, on);
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(v) = old
+            .get("hw_encoder")
+            .and_then(Item::as_str)
+            .and_then(HwEncoderPref::parse)
+        {
+            put_setting(
+                &mut doc,
+                "hw_encoder",
+                toml_edit::value(v.as_str()),
+                hw_encoder_note,
+            );
+        }
+        if let Some(v) = old.get("vaapi_device").and_then(Item::as_str)
+            && !v.trim().is_empty()
+        {
+            put_setting(
+                &mut doc,
+                "vaapi_device",
+                toml_edit::value(v.trim()),
+                vaapi_device_note,
+            );
+        }
+    }
     if let (Some(from), Some(to)) = (
         old.get("code").and_then(Item::as_table_like),
         doc.get_mut("code").and_then(Item::as_table_like_mut),
@@ -1116,6 +1202,22 @@ fn language_note() -> String {
     tr!(
         "# 界面语言：\"zh\"（简体中文）或 \"en\"（English），在托盘菜单或控制台里切换时记下。删掉这一项就跟随系统语言\n",
         "# UI language: \"zh\" (Simplified Chinese) or \"en\" (English), saved when you switch it in the tray menu or the console. Delete this line to follow the system language\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn hw_encoder_note() -> String {
+    tr!(
+        "# Linux 硬件编码后端：\"auto\"（默认）、\"vaapi\"、\"nvenc\" 或 \"software\"，修改后需重启 Airhand\n",
+        "# Linux hardware encoder backend: \"auto\" (default), \"vaapi\", \"nvenc\" or \"software\" (restart Airhand after changing)\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn vaapi_device_note() -> String {
+    tr!(
+        "# Linux VA-API 指定渲染节点（如 \"/dev/dri/renderD128\"），修改后需重启 Airhand\n",
+        "# Linux VA-API render node override (e.g. \"/dev/dri/renderD128\"; restart Airhand after changing)\n"
     )
 }
 
@@ -2317,5 +2419,35 @@ mod tests {
     fn bundle_id_matches_tauri_conf() {
         let conf = include_str!("../tauri.conf.json");
         assert!(conf.contains(&format!("\"identifier\": \"{BUNDLE_ID}\"")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hw_encoder_config_roundtrip() {
+        let s = parse("hw_encoder = \"nvenc\"\nvaapi_device = \"/dev/dri/renderD128\"\n").unwrap();
+        assert_eq!(s.hw_encoder, HwEncoderPref::Nvenc);
+        assert_eq!(s.vaapi_device.as_deref(), Some("/dev/dri/renderD128"));
+
+        let s = parse("hw_encoder = \"VAAPI\"\n").unwrap();
+        assert_eq!(s.hw_encoder, HwEncoderPref::Vaapi);
+
+        let s = parse("hw_encoder = \"software\"\n").unwrap();
+        assert_eq!(s.hw_encoder, HwEncoderPref::Software);
+
+        let s = parse("hw_encoder = \"invalid\"\n").unwrap();
+        assert_eq!(s.hw_encoder, HwEncoderPref::Auto);
+
+        let regen = regenerate(Some(
+            "hw_encoder = \"vaapi\"\nvaapi_device = \"/dev/dri/renderD128\"\n",
+        ))
+        .unwrap()
+        .to_string();
+        assert!(
+            regen.starts_with("# Airhand"),
+            "regenerated config must keep the file header banner first:\n{regen}"
+        );
+        let parsed = parse(&regen).unwrap();
+        assert_eq!(parsed.hw_encoder, HwEncoderPref::Vaapi);
+        assert_eq!(parsed.vaapi_device.as_deref(), Some("/dev/dri/renderD128"));
     }
 }

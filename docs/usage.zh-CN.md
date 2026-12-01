@@ -126,6 +126,8 @@ Airhand 要保存的东西都在一个 `config.toml` 里（里面有注释）。
 | `pause_awdl` | macOS：远程控制时暂停隔空投送（见[被控端](#被控端默认)的“走 Wi-Fi 时画面周期性地卡顿”）：在菜单栏图标的菜单里切换**远程控制时暂停隔空投送**时写入。没有这一项就是 `false`（不暂停）。手动改成 `true` 不会安装组件，要在菜单里打开 |
 | `update_channel` | [自动更新](#自动更新)的通道：`"stable"`（正式版）或 `"prerelease"`（预发布版），在托盘菜单、控制台里切换时写入。没有这一项就是正式版 |
 | `check_updates` | 自动检查更新，在托盘菜单、控制台里切换时写入。没有这一项就是 `true` |
+| `hw_encoder` | Linux：硬件编码后端偏好（`"auto"`、`"vaapi"`、`"nvenc"` 或 `"software"`）。没有这一项时默认 `"auto"`（优先使用正在驱动显示器的显卡）。也可用环境变量 `AIRHAND_HW_ENCODER` 覆盖，修改配置文件后需重启 Airhand |
+| `vaapi_device` | Linux：指定 VA-API 的 DRM 渲染节点路径（如 `"/dev/dri/renderD128"`）。没有这一项时自动选择正在驱动显示器的非 NVIDIA 渲染节点。也可用环境变量 `AIRHAND_VAAPI_DEVICE` 覆盖，修改配置文件后需重启 Airhand |
 | `[code]` | 本机的控制码，以及取回它用的密钥。删掉 `code` 和 `secret` 就会重新分配 |
 | `[host]` | 由 Airhand 维护：本机作为被控端的端到端加密身份（`key`）、配对码和它有没有暂停，都是加密保存的。删掉 `key` 会生成新的身份：连过本机的控制端会提示本机的身份变了 |
 | `[[paired]]` | 由 Airhand 维护：配对过的控制端（公钥、名称、配对的时间），不用配对码就能连。删掉一项就是忘掉那个控制端 |
