@@ -127,13 +127,13 @@ npm run tauri build
 | macOS | `macos/Airhand.app`、`dmg/Airhand_<版本>_<架构>.dmg` |
 | Linux | `deb/Airhand_<版本>_amd64.deb` |
 
-装好之后也可以在 [`config.toml`](docs/usage.zh-CN.md#配置文件) 里修改服务器地址和指纹。Android APK 的构建见[构建 → Android](docs/building.zh-CN.md#androidapk)。
+装好之后也可以在控制台里修改服务器地址和指纹（点标签栏右边的服务器状态，马上生效），或者改 [`config.toml`](docs/usage.zh-CN.md#配置文件)。Android APK 的构建见[构建 → Android](docs/building.zh-CN.md#androidapk)。
 
 ### 3. 连接
 
 1. 两台电脑都装上 Airhand（Windows 运行安装程序，为所有用户安装需要管理员权限，也可以仅为自己安装，只是不能控制锁屏和 UAC；macOS 第一次打开时按提示授予权限）
 2. 在**被控**的电脑上右键托盘图标（macOS 是单击菜单栏图标），看到 6 位**控制码**
-3. 在**你自己**的电脑上，从托盘菜单选择**打开控制台**（macOS / Linux 是**切换为控制端**），输入控制码。第一次连接这台电脑时还要输入它托盘菜单里的 6 位**配对码**，之后就不用了
+3. 在**你自己**的电脑上，从托盘菜单选择**打开控制台**，输入控制码（控制台开着时本机照样能被控制）。第一次连接这台电脑时还要输入它托盘菜单里的 6 位**配对码**，之后就不用了
 
 完整的使用说明见[使用指南](docs/usage.zh-CN.md)。
 
@@ -181,7 +181,7 @@ AIRHAND_SERVER=relay.example.com:4433 AIRHAND_SERVER_FP=<指纹> docker compose 
 | `android/` | Android 应用（Kotlin + Jetpack Compose），手机核心的 JNI 包装 |
 | `ios/` | iOS / iPadOS 应用（SwiftUI + UIKit）、屏幕广播扩展，手机核心的 C 接口包装 |
 
-怎么跑测试、调试工具和项目约定（协议版本、界面文案等）见[开发](docs/development.zh-CN.md)。
+怎么跑测试、调试工具和项目约定（PR 标题、协议版本、界面文案等）见[开发](docs/development.zh-CN.md)。
 
 ## 许可证
 

@@ -145,6 +145,29 @@ export interface AppInfo {
   configPath?: string | null;
 }
 
+/** 中转服务器的设置（桌面版，与 Rust 的 config::ServerConfig 对应） */
+export interface ServerConfig {
+  /** 现在用的服务器地址 host:port */
+  server: string;
+  /** 固定的证书指纹（64 位小写十六进制）；"" = 不固定，第一次连接时记住服务器的证书 */
+  fingerprint: string;
+  /** 没有固定指纹时，第一次连上这个服务器时记住的证书指纹（还没连上过时为 null） */
+  remembered: string | null;
+  /** 编译进程序的地址和指纹（恢复默认用） */
+  defaultServer: string;
+  defaultFingerprint: string;
+}
+
+/** 桌面版：在控制台里改中转服务器的设置（网页版的服务器由部署时的环境变量决定，不能在页面里改） */
+export interface ServerSettings {
+  get(): Promise<ServerConfig>;
+  /**
+   * 保存（写进 config.toml），本机的被控端和控制台马上用新的设置重新连接：和控制台之间的连接会断开一下，
+   * 会话自己重试。返回换好之后的设置
+   */
+  set(server: string, fingerprint: string): Promise<ServerConfig>;
+}
+
 /** 更新通道（与 Rust 的 update::Channel 对应）：正式版（默认）/ 也升级到预发布版（-rc.N） */
 export type UpdateChannel = "stable" | "prerelease";
 
@@ -255,7 +278,20 @@ export interface ConnectOptions {
   view?: StreamView[];
   /** 开始时要不要防窥模式：重连时带上现在的开关，对方的屏幕不会在重连的间隙里露出来；不带是不要 */
   privacy?: boolean;
+  /** 开始时要不要扩展虚拟显示器（无线副屏）：重连时带上现在的规格；不带是不要 */
+  extend?: VirtualDisplaySpec | null;
 }
+
+/** 扩展虚拟显示器（无线副屏）规格，与 airhand_proto::session::VirtualDisplaySpec 对应 */
+export interface VirtualDisplaySpec {
+  width: number;
+  height: number;
+  hz: number;
+  hidpi: boolean;
+}
+
+/** 扩展虚拟显示器（无线副屏）状态，与 airhand_proto::session::ExtendState 对应 */
+export type ExtendState = "unavailable" | "notAllowed" | "off" | "starting" | "on" | "failed";
 
 /**
  * 剪贴板里的文件的一项（airhand_proto::files::FileEntry）：公告里 path 只有一段（名称），列表里是相对被列的目录的几段。
@@ -357,6 +393,8 @@ export type SessionEvent =
   | { type: "mic"; state: MicState; detail: string | null }
   /** 被控端的防窥模式：会话开始时一次，之后有变化再来；对方不支持（Linux、手机、版本旧）时没有。detail：没能打开的原因 */
   | { type: "privacy"; state: PrivacyState; detail: string | null }
+  /** 被控端的扩展虚拟显示器（无线副屏）：会话开始时一次，之后有变化再来；对方不支持时没有 */
+  | { type: "extend"; state: ExtendState; display: string | null; detail: string | null }
   /** 被控端复制了文件（只有网页版会收到；桌面版直接放进本机剪贴板）：要内容时用 remoteList / remoteRead 取 */
   | { type: "clipboardFiles"; clip: number; items: FileEntry[] }
   /** 剪贴板里的文件传不了（被控端那边的、这边的）：哪个文件、为什么 */
@@ -398,6 +436,8 @@ export type Command =
   | { cmd: "mic"; sid: number; enabled: boolean }
   /** 打开 / 关闭被控端的防窥模式（对方的显示器黑屏、键盘鼠标不起作用） */
   | { cmd: "privacy"; sid: number; on: boolean }
+  /** 开启 / 调整 / 关闭被控端的扩展虚拟显示器（无线副屏）；spec 为 null 时关闭 */
+  | { cmd: "extend"; sid: number; spec: VirtualDisplaySpec | null }
   /** 把这里复制的文本发给被控端（网页版：浏览器自己读剪贴板） */
   | { cmd: "clipboard"; sid: number; text: string }
   /** 打开 / 关闭剪贴板同步 */
@@ -444,8 +484,6 @@ export interface Backend {
   command(c: Command): Promise<void>;
   /** 读取本机剪贴板文本（用于"作为按键输入"） */
   localClipboardText(): Promise<string>;
-  /** 切换到被控端（只有桌面版） */
-  switchToHost(): Promise<void>;
   /** 切换界面语言（桌面版同时作用于托盘菜单） */
   setLanguage(lang: Lang): Promise<void>;
   /** 语言被切换（包括在托盘菜单里切换） */
@@ -491,6 +529,8 @@ export interface Backend {
   readonly frame: WindowFrame | null;
   /** 自动更新（只有桌面版；网页控制台随 Docker 镜像更新） */
   readonly updates?: Updates;
+  /** 改中转服务器的设置（只有桌面版） */
+  readonly serverSettings?: ServerSettings;
 }
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */
@@ -502,7 +542,7 @@ export interface WindowFrame {
   onResized(cb: () => void): () => void;
   /** 请求关闭：和点系统的关闭按钮、Alt+F4 一样，先经过 onCloseRequested */
   close(): Promise<void>;
-  /** 直接关闭，不再询问（关闭控制台 = 回到被控端模式） */
+  /** 直接关闭，不再询问（关闭控制台 = 断开所有会话；本机的被控端不受影响） */
   destroy(): Promise<void>;
   /** 用户要关闭窗口：回调返回 false 时先不关（界面询问之后再调用 destroy）。返回取消订阅的函数 */
   onCloseRequested(cb: () => boolean): () => void;

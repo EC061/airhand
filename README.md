@@ -127,13 +127,13 @@ The packages are under `client/src-tauri/target/release/bundle/`:
 | macOS | `macos/Airhand.app`, `dmg/Airhand_<version>_<arch>.dmg` |
 | Linux | `deb/Airhand_<version>_amd64.deb` |
 
-The server address and fingerprint can also be changed later in [`config.toml`](docs/usage.md#configuration-file). For the Android APK, see [Building → Android](docs/building.md#android-apk).
+The server address and fingerprint can also be changed later in the console (click the server status on the right of the tab bar; it takes effect right away) or in [`config.toml`](docs/usage.md#configuration-file). For the Android APK, see [Building → Android](docs/building.md#android-apk).
 
 ### 3. Connect
 
 1. Install Airhand on both computers (on Windows run the installer: installing for all users needs administrator rights, installing just for yourself doesn't but can't control the lock screen and UAC prompts; on macOS grant the permissions it asks for the first time)
 2. On the computer **to be controlled**, right-click the tray icon (on macOS, click the menu bar icon) to see its 6-digit **control code**
-3. On **your** computer, choose **Open console** from the tray menu (**Switch to controller** on macOS / Linux) and enter the code. The first time you connect to that computer, also enter the 6-digit **pairing code** from its tray menu; after that it isn't needed
+3. On **your** computer, choose **Open console** from the tray menu and enter the code (this computer can still be controlled while the console is open). The first time you connect to that computer, also enter the 6-digit **pairing code** from its tray menu; after that it isn't needed
 
 The full guide is in [Usage](docs/usage.md).
 
@@ -181,7 +181,7 @@ See [Security](docs/security.md) for details.
 | `android/` | Android app (Kotlin + Jetpack Compose) and its JNI wrapper of the phone core |
 | `ios/` | iOS / iPadOS app (SwiftUI + UIKit), screen broadcast extension and the C ABI wrapper of the phone core |
 
-How to run the tests, the debugging tools and the project conventions (protocol versions, UI strings…) are in [Development](docs/development.md).
+How to run the tests, the debugging tools and the project conventions (PR titles, protocol versions, UI strings…) are in [Development](docs/development.md).
 
 ## License
 

@@ -29,7 +29,8 @@ test("边缘深度：只在边上一圈里有，越靠外越深，窗口太小�
 });
 
 /**
- * 假的 .canvas-host：在网页的 (0, 40) 处（上面是工具栏），显示区域 1000×600，画面 3000×2000，现在滚到 (1000, 700)。
+ * 假的 .canvas-host：在网页的 (0, 40) 处（上面是工具栏），显示区域 1000×600（右边、下边各有 10 像素的滚动条），
+ * 画面 3000×2000，现在滚到 (1000, 700)。
  * `fire` 发一个指针事件（默认是没按键的鼠标移动），返回事件，看它有没有被拦下
  */
 function fakeHost() {
@@ -42,7 +43,7 @@ function fakeHost() {
     scrollHeight: 2000,
     scrollLeft: 1000,
     scrollTop: 700,
-    getBoundingClientRect: () => ({ left: 0, top: 40 }),
+    getBoundingClientRect: () => ({ left: 0, top: 40, width: 1010, height: 610 }),
     addEventListener(name: string, fn: (e: any) => void) { handlers.set(name, fn); },
     ownerDocument: {
       defaultView: {
@@ -54,8 +55,9 @@ function fakeHost() {
   };
   const fire = (type: string, init: any = {}) => {
     const e = {
-      type, pointerType: "mouse", button: -1, buttons: 0, target: host, stopped: false,
+      type, pointerType: "mouse", button: -1, buttons: 0, target: host, stopped: false, prevented: false,
       stopPropagation() { e.stopped = true; },
+      preventDefault() { e.prevented = true; },
       ...init,
     };
     handlers.get(type)?.(e);
@@ -63,6 +65,45 @@ function fakeHost() {
   };
   return { host, fire, frames, handlers };
 }
+
+test("滚轮停在横向滚动条上：左右滚；纵向滚动条、交汇角、画面上、Ctrl + 滚轮不管", () => {
+  const { host, fire } = fakeHost();
+  const s = new ViewScroll(() => "bar", () => {});
+  s.attach(host);
+  const wheel = (clientX: number, clientY: number, init: any = {}) =>
+    fire("wheel", { clientX, clientY, deltaX: 0, deltaY: 120, deltaMode: 0, ...init });
+
+  // 横向滚动条：y 在 40 + 600 到 40 + 610 之间
+  assert.equal(wheel(500, 645).prevented, true);
+  assert.equal(host.scrollLeft, 1120);
+  assert.equal(host.scrollTop, 700);
+  wheel(500, 645, { deltaY: -2, deltaMode: 1 }); // 按行算：一行 40 像素
+  assert.equal(host.scrollLeft, 1040);
+  wheel(500, 645, { deltaX: 30, deltaY: 2 }); // 触控板往右划：取动得多的 deltaX
+  assert.equal(host.scrollLeft, 1070);
+  wheel(500, 645, { deltaY: 5000 }); // 到画面的边为止
+  assert.equal(host.scrollLeft, 2000);
+
+  const untouched: [string, number, number, any?][] = [
+    ["纵向滚动条：浏览器自己上下滚", 1005, 340],
+    ["两条滚动条交汇的角", 1005, 645],
+    ["Ctrl + 滚轮：浏览器缩放", 500, 645, { ctrlKey: true }],
+    ["画面上（指针锁定时位置不变，target 也是画面）", 500, 645, { target: {} }],
+    ["画面中间", 500, 340],
+  ];
+  for (const [name, x, y, init] of untouched) assert.equal(wheel(x, y, init).prevented, false, name);
+  assert.equal(host.scrollLeft, 2000);
+  assert.equal(host.scrollTop, 700);
+
+  // 左右放得下，没有横向滚动条
+  host.scrollWidth = 1000;
+  assert.equal(wheel(500, 645).prevented, false);
+  // 不显示滚动条（适应窗口、自动滚动、边缘滚动）：clientWidth / clientHeight 就是整个大小
+  host.scrollWidth = 3000;
+  host.clientWidth = 1010;
+  host.clientHeight = 610;
+  assert.equal(wheel(500, 645).prevented, false);
+});
 
 /** 移动系统指针：记下来，由测试决定什么时候移好、移不了 */
 function fakeWarp() {

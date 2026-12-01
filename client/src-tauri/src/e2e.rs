@@ -104,7 +104,7 @@ async fn open_session(
     req_id: u32,
 ) -> Established {
     let me = Identity::generate();
-    let intro = secure::controller_intro("e2e", "test", settings, audio, Vec::new(), false);
+    let intro = secure::controller_intro("e2e", "test", settings, audio, Vec::new(), false, None);
     let (initiator, init) = secure::initiate(InitiatorParams {
         code,
         me: &me,
@@ -434,6 +434,11 @@ async fn e2e_roundtrip() {
             }
             // 防窥模式（装了虚拟显示器驱动的 Windows、有辅助功能权限的 macOS 被控端能开）：这个测试不开
             HostMsg::Privacy { state, detail } => println!("防窥模式: {state:?} {detail:?}"),
+            HostMsg::Extend {
+                state,
+                display,
+                detail,
+            } => println!("扩展副屏: {state:?} {display:?} {detail:?}"),
             HostMsg::Notice(notice) => {
                 println!("提示: {notice:?}");
                 match notice.expect("同一个版本的提示都认识") {
@@ -897,7 +902,7 @@ async fn e2e_mic() {
     let _ = ctl.send.finish();
 }
 
-/// 被控端停下再启动（macOS / Linux 打开控制台、再关掉，见 `switch_services`）：和托盘一样用同一个 [`HostCode`]。
+/// 被控端停下再启动：用同一个 [`HostCode`]（见它的说明）。
 /// 返回新的被控端、它的状态和它领到的控制码
 async fn restart_host(host: HostService, code: &HostCode) -> (HostService, status::StatusHub, u32) {
     drop(host);
