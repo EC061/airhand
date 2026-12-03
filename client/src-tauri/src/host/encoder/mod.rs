@@ -133,6 +133,7 @@ pub trait VideoEncoder {
     /// 更新目标码率。支持动态码率的后端（OpenH264、Media Foundation、VideoToolbox、Linux NVENC）
     /// 会不重建编码器、不产生关键帧地直接生效；无法无关键帧调码率的后端（如 Linux VA-API）
     /// 可能延迟到持续变化或下次关键帧时再下发，并开启新 GOP（由 [`EncodedFrame::key`] 反映实际输出）。
+    /// Linux NVENC 的码率持续变化一倍以上时还会按新码率重设 VBV，同样出一个关键帧。
     fn set_bitrate(&mut self, kbps: u32);
     /// 能控制几个长期参考帧的槽位（0：不能，丢了帧只能编关键帧，见 `airhand_link::refs`）
     fn ltr_slots(&self) -> u8 {

@@ -3,11 +3,13 @@
 //!
 //! * 使用系统已安装的 GStreamer（`gstreamer1.0-plugins-bad` 里的 `va` 和 `nvcodec` 插件，本包已依赖它），
 //!   不维护 FFmpeg ABI 偏移表，运行时缺少硬件编码插件或驱动时安静回退到 OpenH264；
-//! * **NVENC**（`nvcudah264enc` / `nvcudah265enc` / GStreamer 1.26+ `nvav1enc`）：固定 `vbv-buffer-size`，
-//!   运行时只改 `bitrate` / `max-bitrate`，不触发 IDR 即可在当帧生效；
+//! * **NVENC**（`nvcudah264enc` / `nvcudah265enc` / GStreamer 1.26+ `nvav1enc`）：
+//!   运行时只改 `bitrate` / `max-bitrate`，不触发 IDR 即可在当帧生效；`vbv-buffer-size` 改动会让编码器整个重新初始化
+//!   （出 IDR），所以只在码率持续偏离到 VBV 差出一倍以上时才按新码率重设（滞回，见 [`NVENC_VBV_RULE`]）；
 //! * **VA-API**（`va` 插件的 `vah264enc` / `vah265enc` / `vaav1enc` 及多卡/低功耗变体）：
 //!   `b-frames=0`、`ref-frames=1`、AV1 关闭未来参考（`hierarchical-level=1`、`gf-group-size=1`）；
 //!   改码率会重启 GOP（产生关键帧），因此仅对 VA-API 保留码率滞回，防止拥塞时 IDR 震荡；
+//!   HRD 缓冲（`cpb-size`）跟着码率一起设成 GStreamer 允许的最小值（见 [`vaapi_cpb_kbits`]）；
 //! * **双显卡自动选择**（`hw_encoder = "auto"`）：优先选正在驱动已连接显示器的那一侧显卡；
 //!   驱动显示器的 VA-API 显卡已提供硬编能力时不再探测次选 NVENC。所有探测均按需延迟执行并缓存结果。
 
@@ -39,11 +41,26 @@ const PCI_VENDOR_AMD: &str = "0x1002";
 /// Linux DRM 字符设备主设备号（`Documentation/admin-guide/devices.txt`）
 const DRM_MAJOR: u64 = 226;
 
-/// VA-API 码率滞回窗口：下降 ≥ 1.25× 持续 2 秒、上升 ≥ 1.3× 持续 6 秒才下发，避免拥塞时 IDR 震荡
+/// 滞回的保持时间：目标持续偏离（下降 2 秒、上升 6 秒）才下发，避免拥塞时 IDR 震荡
 const BITRATE_DROP_HOLD: Duration = Duration::from_secs(2);
 const BITRATE_RAISE_HOLD: Duration = Duration::from_secs(6);
-/// VA-API 改码率失败后的退避窗口
+/// 下发失败后的退避窗口
 const BITRATE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+/// VA-API 码率：下降 ≥ 1.25×、上升 ≥ 1.3× 才计时；反正要出关键帧时有变化就顺带下发
+const VA_BITRATE_RULE: HysteresisRule = HysteresisRule {
+    drop_permille: 1_250,
+    raise_permille: 1_300,
+    piggyback_permille: 1_000,
+};
+
+/// NVENC VBV：按当前码率算出的大小和正在用的差出一倍才计时（VBV 偏大，拥塞时单帧能冲得很大；
+/// 偏小，码率升上去之后每帧都被压在 VBV 以内）；反正要出关键帧时差出 1.5 倍就顺带重设
+const NVENC_VBV_RULE: HysteresisRule = HysteresisRule {
+    drop_permille: 2_000,
+    raise_permille: 2_000,
+    piggyback_permille: 1_500,
+};
 
 /// 硬件编码分辨率边界（必须为偶数；探测使用 256×256 以高于各硬件编码器最小宽/高）
 const MIN_DIM: u32 = 64;
@@ -53,8 +70,9 @@ const PROBE_DIM: u32 = 256;
 /// 拉取编码结果的超时：首帧允许硬件会话初始化，稳态帧快速失败以触发回退
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(2_500);
 const STEADY_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
-/// Drop 时关闭管线的超时，防止驱动卡死拖住采集/编码线程
-const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+/// Drop 时关闭管线的超时，防止驱动卡死拖住采集/编码线程。超时的 factory 在本进程里不再使用，
+/// 所以不能太紧：机器忙的时候销毁 CUDA 上下文 / VA 上下文也可能要几百毫秒
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// AV1 2 字节 Temporal Delimiter OBU（`obu_type=2`, `has_size=1`, `size=0`）
 const AV1_TEMPORAL_DELIMITER: [u8; 2] = [0x12, 0x00];
@@ -690,7 +708,8 @@ fn discover_nvenc_candidates(codec: Codec) -> Vec<Candidate> {
     let names: &[&str] = match codec {
         Codec::H264 => &["nvcudah264enc", "nvh264enc"],
         Codec::H265 => &["nvcudah265enc", "nvh265enc"],
-        Codec::AV1 => &["nvcudaav1enc", "nvav1enc"],
+        // GStreamer 1.26 的 CUDA 模式 AV1 编码器就叫 `nvav1enc`（没有 `nvcudaav1enc`）
+        Codec::AV1 => &["nvav1enc"],
         Codec::Unknown(_) => return Vec::new(),
     };
     let mut out = Vec::new();
@@ -803,7 +822,16 @@ fn probe_cache() -> &'static ProbeCache {
                 Backend::Vaapi => discover_va_candidates(codec, &va_nodes),
                 Backend::Nvenc => discover_nvenc_candidates(codec),
             },
-            |cand| LinuxHwEncoder::open_candidate(cand, PROBE_DIM, PROBE_DIM, 30, 2_000).is_ok(),
+            |cand| {
+                if is_factory_broken(&cand.factory) {
+                    return false;
+                }
+                // 先关掉（这条语句结束时释放）再看：关闭时卡住的 factory 已经被拉黑，
+                // `new()` 不会再用它，就不能报告成可用的格式
+                let opened =
+                    LinuxHwEncoder::open_candidate(cand, PROBE_DIM, PROBE_DIM, 30, 2_000).is_ok();
+                opened && !is_factory_broken(&cand.factory)
+            },
         )
     })
 }
@@ -875,23 +903,30 @@ pub(crate) fn av1_has_sequence_header(data: &[u8]) -> bool {
     false
 }
 
-/// AV1 码流是否同时包含非空 Sequence Header OBU（`obu_type == 1`）与编码帧/帧头 OBU（`obu_type == 3 | 6`），
-/// 防止只有序列头、没有画面数据的访问单元被当作可独立解码的关键帧。
-fn av1_has_sequence_header_and_frame(data: &[u8]) -> bool {
+/// AV1 访问单元是否是带序列头的关键帧：先有非空 Sequence Header OBU（`obu_type == 1`），
+/// 之后第一个帧 / 帧头 OBU（`obu_type == 6 | 3`）是 `KEY_FRAME`（不是 `show_existing_frame`）。
+/// 只看有没有序列头和帧不够：编码器可以在每一帧前都重复序列头，帧本身却是帧间帧。
+fn av1_is_key_frame_with_sequence_header(data: &[u8]) -> bool {
     let mut i = 0usize;
-    let mut has_seq = false;
-    let mut has_frame = false;
+    // Sequence Header 的 `reduced_still_picture_header`：为 1 时帧头里没有 frame_type，所有帧都是关键帧
+    let mut reduced_still = None;
     while i < data.len() {
         let Some((obu_type, size, next)) = parse_av1_obu(data, i) else {
             return false;
         };
-        if obu_type == 1 && size > 0 {
-            has_seq = true;
-        } else if (obu_type == 3 || obu_type == 6) && size > 0 {
-            has_frame = true;
-        }
-        if has_seq && has_frame {
-            return true;
+        let payload = &data[next - size..next];
+        match obu_type {
+            // seq_profile f(3)、still_picture f(1)、reduced_still_picture_header f(1)
+            1 if size > 0 => reduced_still = Some(payload[0] & 0x08 != 0),
+            3 | 6 if size > 0 => {
+                // 帧在序列头之前：这个访问单元解码不了
+                let Some(reduced) = reduced_still else {
+                    return false;
+                };
+                // uncompressed_header()：show_existing_frame f(1)、frame_type f(2)（KEY_FRAME = 0）
+                return reduced || (payload[0] & 0x80 == 0 && (payload[0] >> 5) & 0x03 == 0);
+            }
+            _ => {}
         }
         i = next;
     }
@@ -899,17 +934,14 @@ fn av1_has_sequence_header_and_frame(data: &[u8]) -> bool {
 }
 
 /// 确保 AV1 帧以合法的 Temporal Delimiter OBU（`obu_type == 2`, `size == 0`）开头，
-/// 兼容带多字节 LEB128 零长度编码的硬件编码器，不重复插入 TD OBU。
-pub(crate) fn ensure_av1_temporal_delimiter(src: &[u8]) -> Vec<u8> {
-    if let Some((obu_type, size, _)) = parse_av1_obu(src, 0)
-        && obu_type == 2
-        && size == 0
-    {
-        return src.to_vec();
+/// 兼容带多字节 LEB128 零长度编码的硬件编码器，不重复插入 TD OBU（已经有的话原样返回，不复制）。
+pub(crate) fn ensure_av1_temporal_delimiter(data: Vec<u8>) -> Vec<u8> {
+    if let Some((2, 0, _)) = parse_av1_obu(&data, 0) {
+        return data;
     }
-    let mut out = Vec::with_capacity(AV1_TEMPORAL_DELIMITER.len() + src.len());
+    let mut out = Vec::with_capacity(AV1_TEMPORAL_DELIMITER.len() + data.len());
     out.extend_from_slice(&AV1_TEMPORAL_DELIMITER);
-    out.extend_from_slice(src);
+    out.extend_from_slice(&data);
     out
 }
 
@@ -938,14 +970,15 @@ pub(crate) fn is_sync_keyframe_with_headers(codec: Codec, data: &[u8]) -> bool {
             }
             irap && vps && sps && pps
         }
-        Codec::AV1 => av1_has_sequence_header_and_frame(data),
+        Codec::AV1 => av1_is_key_frame_with_sequence_header(data),
         Codec::Unknown(_) => false,
     }
 }
 
 // ───────────────────────────── 码率计算与滞回状态机 ─────────────────────────────
 
-/// NVENC 固定 VBV 缓冲区大小（kbits）：只在管线初始化时设置一次，避免运行时改动触发 NVENC 全量重初始化和 IDR。
+/// NVENC 的 VBV 缓冲区大小（kbit）：约 4 帧的数据量。改动它会让 NVENC 整个重新初始化（出 IDR），
+/// 所以只在初始化时设，之后码率持续偏离一倍以上才重设（见 [`NVENC_VBV_RULE`]）。
 pub(crate) fn nvenc_vbv_kbits(kbps: u32, fps: u8) -> u32 {
     let base = kbps.max(8_000);
     (base.saturating_mul(4) / u32::from(fps.max(1))).clamp(512, 8_192)
@@ -957,36 +990,72 @@ pub(crate) fn vaapi_bitrate_prop(kbps: u32) -> u32 {
     kbps.max(100)
 }
 
-/// VA-API 专用码率滞回状态机（支持注入时钟，方便无硬件单元测试）。
+/// VA-API VBR 的 `target-percentage`：峰值码率是目标的 100/67 ≈ 1.5 倍，和 Media Foundation、VideoToolbox、NVENC 一样
+const VA_TARGET_PERCENTAGE: u32 = 67;
+/// GStreamer `va` 编码器 `target-percentage` 的默认值（没法设置时按它算峰值码率）
+const VA_DEFAULT_TARGET_PERCENTAGE: u32 = 66;
+
+/// VA-API 的 HRD 缓冲（`cpb-size`，kbit）。
+///
+/// GStreamer 不设时取 2 秒的峰值码率（`_calculate_bitrate_hrd`），约是目标码率 3 秒的数据，单帧（强制 IDR、
+/// 场景切换、每 1024 帧的周期 IDR）几乎不受约束；它还会把算出来的值写回 `cpb-size`，之后降码率重新配置时
+/// 沿用旧值（20 → 5 Mbps 后约是新码率 12 秒的数据）。所以每次设码率都一起设它，取 GStreamer 允许的最小值：
+/// 峰值码率的一半（再小会被丢掉、换回 2 秒）。峰值码率按 GStreamer 的算法（向下取整）：
+/// VBR 是 `bitrate * 100 / target-percentage`，CBR（`target_percentage = 100`）就是 `bitrate`。
+pub(crate) fn vaapi_cpb_kbits(bitrate: u32, target_percentage: u32) -> u32 {
+    let peak = u64::from(bitrate) * 100 / u64::from(target_percentage.clamp(1, 100));
+    u32::try_from(peak.div_ceil(2)).unwrap_or(u32::MAX)
+}
+
+/// 滞回规则：目标和当前值之比（千分比）到多少才开始计时；反正要出关键帧时，到多少就顺带下发
+/// （1000：有变化就下发）。
+#[derive(Debug, Clone, Copy)]
+struct HysteresisRule {
+    drop_permille: u64,
+    raise_permille: u64,
+    piggyback_permille: u64,
+}
+
+/// `hi / lo` 至少是 `permille / 1000`
+fn ratio_at_least(hi: u32, lo: u32, permille: u64) -> bool {
+    u64::from(hi) * 1000 >= u64::from(lo) * permille
+}
+
+/// 下发一次就要出关键帧的参数（VA-API 的码率、NVENC 的 VBV）用的滞回状态机：目标持续偏离当前值一段时间
+/// （下降 [`BITRATE_DROP_HOLD`]、上升 [`BITRATE_RAISE_HOLD`]）才下发，避免拥塞时 IDR 震荡。
+/// 时钟由调用方传入，方便无硬件单元测试。
 #[derive(Debug)]
-struct VaBitrateState {
-    active_kbps: u32,
-    target_kbps: u32,
+struct Hysteresis {
+    rule: HysteresisRule,
+    active: u32,
+    target: u32,
     pending: Option<(Instant, BitrateDir)>,
     fail_until: Option<Instant>,
 }
 
-impl VaBitrateState {
-    fn new(kbps: u32) -> Self {
-        let kbps = kbps.max(100);
+impl Hysteresis {
+    fn new(rule: HysteresisRule, value: u32) -> Self {
         Self {
-            active_kbps: kbps,
-            target_kbps: kbps,
+            rule,
+            active: value,
+            target: value,
             pending: None,
             fail_until: None,
         }
     }
 
-    fn set_target(&mut self, kbps: u32, now: Instant) {
-        let kbps = kbps.max(100);
-        self.target_kbps = kbps;
-        let dir = if kbps.saturating_mul(5) <= self.active_kbps.saturating_mul(4) {
-            Some(BitrateDir::Drop)
-        } else if kbps.saturating_mul(10) >= self.active_kbps.saturating_mul(13) {
-            Some(BitrateDir::Raise)
-        } else {
-            None
-        };
+    fn set_target(&mut self, value: u32, now: Instant) {
+        self.target = value;
+        let dir =
+            if value < self.active && ratio_at_least(self.active, value, self.rule.drop_permille) {
+                Some(BitrateDir::Drop)
+            } else if value > self.active
+                && ratio_at_least(value, self.active, self.rule.raise_permille)
+            {
+                Some(BitrateDir::Raise)
+            } else {
+                None
+            };
         match dir {
             Some(d) => match self.pending {
                 Some((_, cur)) if cur == d => {}
@@ -997,12 +1066,14 @@ impl VaBitrateState {
     }
 
     fn should_apply(&self, force_key: bool, now: Instant) -> Option<u32> {
-        if self.target_kbps == self.active_kbps {
+        if self.target == self.active {
             return None;
         }
         if self.fail_until.is_some_and(|until| now < until) {
             return None;
         }
+        let (hi, lo) = (self.target.max(self.active), self.target.min(self.active));
+        let piggyback = force_key && ratio_at_least(hi, lo, self.rule.piggyback_permille);
         let sustained = self.pending.is_some_and(|(since, dir)| {
             let hold = match dir {
                 BitrateDir::Drop => BITRATE_DROP_HOLD,
@@ -1010,11 +1081,11 @@ impl VaBitrateState {
             };
             now.saturating_duration_since(since) >= hold
         });
-        (force_key || sustained).then_some(self.target_kbps)
+        (piggyback || sustained).then_some(self.target)
     }
 
-    fn mark_applied(&mut self, kbps: u32) {
-        self.active_kbps = kbps;
+    fn mark_applied(&mut self, value: u32) {
+        self.active = value;
         self.pending = None;
         self.fail_until = None;
     }
@@ -1242,7 +1313,8 @@ fn output_caps_candidates(codec: Codec) -> Vec<gst::Caps> {
     }
 }
 
-fn configure_nvenc(enc: &gst::Element, codec: Codec, fps: u8, kbps: u32) -> Result<()> {
+/// 配置 NVENC 编码器，返回设置的 `vbv-buffer-size`（kbit；`None`：驱动不支持自定义 VBV，没有这个属性）。
+fn configure_nvenc(enc: &gst::Element, codec: Codec, fps: u8, kbps: u32) -> Option<u32> {
     let kbps = kbps.max(100);
     // GStreamer 1.24+ 支持 `preset=p4` + `tune=ultra-low-latency`；Debian 12 (1.22) 无 `tune`，使用旧式低延迟 preset
     if enc.find_property("tune").is_some() {
@@ -1267,17 +1339,16 @@ fn configure_nvenc(enc: &gst::Element, codec: Codec, fps: u8, kbps: u32) -> Resu
         let _ = try_set_bool(enc, "repeat-sequence-header", true);
         let _ = try_set_bool(enc, "aud", false);
     }
-    // 固定 VBV 大小（kbits），运行时不再修改，确保 `bitrate`/`max-bitrate` 走软重配不产生 IDR
-    let vbv = nvenc_vbv_kbits(kbps, fps);
-    let _ = try_set_u32(enc, "vbv-buffer-size", vbv);
+    // VBV 大小（kbit）平时不改，`bitrate`/`max-bitrate` 走软重配、不产生 IDR（见 [`NVENC_VBV_RULE`]）
+    let vbv = try_set_u32(enc, "vbv-buffer-size", nvenc_vbv_kbits(kbps, fps));
     let max_kbps = kbps.saturating_mul(3) / 2;
     let _ = try_set_u32(enc, "max-bitrate", max_kbps);
     let _ = try_set_u32(enc, "bitrate", kbps);
-    Ok(())
+    vbv
 }
 
-/// 配置 VA-API 编码器。
-fn configure_vaapi(enc: &gst::Element, codec: Codec, kbps: u32) -> Result<()> {
+/// 配置 VA-API 编码器，返回峰值码率用的 `target-percentage`（CBR 为 100，见 [`vaapi_cpb_kbits`]）。
+fn configure_vaapi(enc: &gst::Element, codec: Codec, kbps: u32) -> Result<u32> {
     let kbps = kbps.max(100);
     if enc.find_property("b-frames").is_some() && try_set_u32(enc, "b-frames", 0).is_none() {
         bail!("failed to set b-frames=0 on VA-API encoder");
@@ -1298,15 +1369,22 @@ fn configure_vaapi(enc: &gst::Element, codec: Codec, kbps: u32) -> Result<()> {
     let _ = try_set_u32(enc, "key-int-max", 1024);
     let _ = try_set_u32(enc, "target-usage", 4);
 
+    // 不知道用的是哪种码率控制时，峰值码率按 GStreamer 默认的 target-percentage 算（偏大，缓冲不会低于下限）
+    let mut target_percentage = VA_DEFAULT_TARGET_PERCENTAGE;
     if enc.find_property("rate-control").is_some() {
         if try_set_str(enc, "rate-control", "vbr").unwrap_or(false) {
-            let _ = try_set_u32(enc, "target-percentage", 67);
-        } else if !try_set_str(enc, "rate-control", "cbr").unwrap_or(false) {
+            target_percentage = try_set_u32(enc, "target-percentage", VA_TARGET_PERCENTAGE)
+                .unwrap_or(VA_DEFAULT_TARGET_PERCENTAGE);
+        } else if try_set_str(enc, "rate-control", "cbr").unwrap_or(false) {
+            target_percentage = 100;
+        } else {
             bail!("VA-API encoder exposes neither VBR nor CBR rate control");
         }
     }
-    let _ = try_set_u32(enc, "bitrate", vaapi_bitrate_prop(kbps));
-    Ok(())
+    let bitrate = vaapi_bitrate_prop(kbps);
+    let _ = try_set_u32(enc, "bitrate", bitrate);
+    let _ = try_set_u32(enc, "cpb-size", vaapi_cpb_kbits(bitrate, target_percentage));
+    Ok(target_percentage)
 }
 
 fn create_buffer_pool(video_info: &gst_video::VideoInfo) -> Result<gst::BufferPool> {
@@ -1339,10 +1417,16 @@ fn pop_bus_error(pipeline: &gst::Pipeline) -> Option<String> {
 enum Mode {
     Nvenc {
         active_kbps: u32,
+        fps: u8,
+        /// `vbv-buffer-size`（kbit）的滞回；`None`：驱动不支持自定义 VBV，不重设
+        vbv: Option<Hysteresis>,
     },
     Vaapi {
         bitrate_mutable_playing: bool,
-        rate: VaBitrateState,
+        /// 峰值码率用的 `target-percentage`（见 [`vaapi_cpb_kbits`]）
+        target_percentage: u32,
+        /// `bitrate`（kbps）的滞回
+        rate: Hysteresis,
     },
 }
 
@@ -1492,15 +1576,20 @@ impl LinuxHwEncoder {
 
         let mode = match cand.backend {
             Backend::Nvenc => {
-                configure_nvenc(&enc, cand.codec, fps, kbps)?;
-                Mode::Nvenc { active_kbps: kbps }
+                let vbv = configure_nvenc(&enc, cand.codec, fps, kbps);
+                Mode::Nvenc {
+                    active_kbps: kbps,
+                    fps,
+                    vbv: vbv.map(|kbits| Hysteresis::new(NVENC_VBV_RULE, kbits)),
+                }
             }
             Backend::Vaapi => {
-                configure_vaapi(&enc, cand.codec, kbps)?;
+                let target_percentage = configure_vaapi(&enc, cand.codec, kbps)?;
                 let bitrate_mutable_playing = is_mutable_playing(&enc, "bitrate");
                 Mode::Vaapi {
                     bitrate_mutable_playing,
-                    rate: VaBitrateState::new(kbps),
+                    target_percentage,
+                    rate: Hysteresis::new(VA_BITRATE_RULE, vaapi_bitrate_prop(kbps)),
                 }
             }
         };
@@ -1592,9 +1681,15 @@ impl LinuxHwEncoder {
         Ok(())
     }
 
-    /// 在 NVENC 上直接更新 `bitrate` / `max-bitrate`（保持 `vbv-buffer-size` 不变，无 IDR）。
-    fn apply_nvenc_bitrate(&mut self, kbps: u32) {
-        let Mode::Nvenc { active_kbps } = &mut self.mode else {
+    /// 在 NVENC 上直接更新 `bitrate` / `max-bitrate`（保持 `vbv-buffer-size` 不变，无 IDR）；
+    /// VBV 按新码率该有的大小只记进滞回，持续偏离时才在 [`VideoEncoder::encode`] 里重设。
+    fn apply_nvenc_bitrate(&mut self, kbps: u32, now: Instant) {
+        let Mode::Nvenc {
+            active_kbps,
+            fps,
+            vbv,
+        } = &mut self.mode
+        else {
             return;
         };
         let kbps = kbps.max(100);
@@ -1611,22 +1706,46 @@ impl LinuxHwEncoder {
             let _ = try_set_u32(&self.enc, "max-bitrate", max_kbps);
         }
         *active_kbps = kbps;
+        if let Some(vbv) = vbv {
+            vbv.set_target(nvenc_vbv_kbits(kbps, *fps), now);
+        }
+    }
+
+    /// NVENC 的码率持续偏离 VBV 一倍以上（或者反正要出关键帧、偏离 1.5 倍以上）时按现在的码率重设 VBV。
+    /// 编码器会在这一帧整个重新初始化，输出带参数集的 IDR（由码流判断，见 [`is_sync_keyframe_with_headers`]）。
+    fn resize_nvenc_vbv(&mut self, force_key: bool, now: Instant) {
+        let Mode::Nvenc { vbv: Some(vbv), .. } = &mut self.mode else {
+            return;
+        };
+        let Some(kbits) = vbv.should_apply(force_key, now) else {
+            return;
+        };
+        if try_set_u32(&self.enc, "vbv-buffer-size", kbits).is_some() {
+            vbv.mark_applied(kbits);
+            debug!(encoder = %self.info.name, kbits, "resized the NVENC VBV");
+        } else {
+            vbv.mark_failed(now);
+        }
     }
 
     /// 在 VA-API 上应用新的码率，返回是否已因此重启 GOP（重启后下一帧必然是 IDR，无需再发 flush）。
     fn apply_vaapi_bitrate(&mut self, kbps: u32) -> Result<bool> {
         let Mode::Vaapi {
             bitrate_mutable_playing,
+            target_percentage,
             ..
         } = self.mode
         else {
             return Ok(false);
         };
         let rate = vaapi_bitrate_prop(kbps);
+        let cpb = vaapi_cpb_kbits(rate, target_percentage);
         if bitrate_mutable_playing {
             if try_set_u32(&self.enc, "bitrate", rate).is_none() {
                 bail!("failed to set VA-API bitrate property");
             }
+            // `cpb-size` 本身不触发重新配置，只记下来：上面改 `bitrate` 触发的那次重新配置一起生效
+            let _ = try_set_u32(&self.enc, "cpb-size", cpb);
             // `vah264enc`/`vah265enc` 更改 bitrate 后会自动重启 GOP 并输出带参数集的 IDR
             Ok(true)
         } else {
@@ -1636,6 +1755,7 @@ impl LinuxHwEncoder {
                 .set_state(gst::State::Ready)
                 .map_err(|e| anyhow!("VA-API Ready transition failed: {e:?}"))?;
             let set_ok = try_set_u32(&self.enc, "bitrate", rate).is_some();
+            let _ = try_set_u32(&self.enc, "cpb-size", cpb);
             pipeline.set_state(gst::State::Playing).map_err(|e| {
                 let detail = pop_bus_error(pipeline).unwrap_or_default();
                 anyhow!("VA-API Playing restore failed: {e:?} {detail}")
@@ -1764,7 +1884,7 @@ impl LinuxHwEncoder {
             bail!("hardware encoder produced an empty frame");
         }
         let data = if self.info.codec == Codec::AV1 {
-            ensure_av1_temporal_delimiter(&combined)
+            ensure_av1_temporal_delimiter(combined)
         } else {
             combined
         };
@@ -1790,9 +1910,10 @@ impl VideoEncoder for LinuxHwEncoder {
     }
 
     fn set_bitrate(&mut self, kbps: u32) {
+        let now = Instant::now();
         match &mut self.mode {
-            Mode::Nvenc { .. } => self.apply_nvenc_bitrate(kbps),
-            Mode::Vaapi { rate, .. } => rate.set_target(kbps, Instant::now()),
+            Mode::Nvenc { .. } => self.apply_nvenc_bitrate(kbps, now),
+            Mode::Vaapi { rate, .. } => rate.set_target(vaapi_bitrate_prop(kbps), now),
         }
     }
 
@@ -1802,9 +1923,11 @@ impl VideoEncoder for LinuxHwEncoder {
             self.need_initial_key = false;
         }
 
+        let now = Instant::now();
+        self.resize_nvenc_vbv(force_key, now);
         let mut gop_restarted_by_bitrate = false;
         let va_apply = match &self.mode {
-            Mode::Vaapi { rate, .. } => rate.should_apply(force_key, Instant::now()),
+            Mode::Vaapi { rate, .. } => rate.should_apply(force_key, now),
             Mode::Nvenc { .. } => None,
         };
         if let Some(target_kbps) = va_apply {
@@ -1827,7 +1950,7 @@ impl VideoEncoder for LinuxHwEncoder {
                         "VA-API bitrate update failed, backing off retry: {e:#}"
                     );
                     if let Mode::Vaapi { rate, .. } = &mut self.mode {
-                        rate.mark_failed(Instant::now());
+                        rate.mark_failed(now);
                     }
                 }
             }
@@ -1925,13 +2048,30 @@ mod tests {
         assert!(!is_sync_keyframe_with_headers(Codec::H265, &h265_no_vps));
 
         // AV1: TD(2, len=0) + SeqHdr(1, len=2) + Frame(6, len=2) -> 合法关键帧
+        // （序列头 0xaa：reduced_still_picture_header = 1，所有帧都是关键帧）
         let key_with_frame = [0x12, 0x00, 0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x02, 0x11, 0x22];
         assert!(av1_has_sequence_header(&key_with_frame));
         assert!(is_sync_keyframe_with_headers(Codec::AV1, &key_with_frame));
         assert_eq!(
-            ensure_av1_temporal_delimiter(&key_with_frame),
+            ensure_av1_temporal_delimiter(key_with_frame.to_vec()),
             key_with_frame
         );
+
+        // 普通序列头（0x00）：看帧头的 show_existing_frame 和 frame_type
+        // Frame OBU：0x10 = KEY_FRAME；0x20 = INTER_FRAME；0x80 = show_existing_frame
+        let key = [0x12, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x32, 0x02, 0x10, 0x00];
+        assert!(is_sync_keyframe_with_headers(Codec::AV1, &key));
+        // Frame Header OBU（3）同样认
+        let key_hdr = [0x12, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x1a, 0x01, 0x10];
+        assert!(is_sync_keyframe_with_headers(Codec::AV1, &key_hdr));
+        // 每帧都重复序列头的帧间帧、显示已有帧不是关键帧
+        let inter = [0x12, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x32, 0x02, 0x20, 0x00];
+        assert!(!is_sync_keyframe_with_headers(Codec::AV1, &inter));
+        let shown = [0x12, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x1a, 0x01, 0x80];
+        assert!(!is_sync_keyframe_with_headers(Codec::AV1, &shown));
+        // 帧在序列头之前
+        let late_seq = [0x12, 0x00, 0x32, 0x02, 0x10, 0x00, 0x0a, 0x02, 0x00, 0x00];
+        assert!(!is_sync_keyframe_with_headers(Codec::AV1, &late_seq));
 
         // 只有 TD + SeqHdr、没有编码帧的访问单元不应视为可独立解码的关键帧
         let hdr_only = [0x12, 0x00, 0x0a, 0x02, 0xaa, 0xbb];
@@ -1940,15 +2080,18 @@ mod tests {
 
         // 缺少 TD 时补齐 0x12 0x00；已带多字节 LEB128 零长 TD 时不重复插入
         let no_td = [0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x02, 0x11, 0x22];
-        assert_eq!(ensure_av1_temporal_delimiter(&no_td), key_with_frame);
+        assert_eq!(
+            ensure_av1_temporal_delimiter(no_td.to_vec()),
+            key_with_frame
+        );
         let padded_td = [0x12, 0x80, 0x00, 0x0a, 0x02, 0xaa, 0xbb];
-        assert_eq!(ensure_av1_temporal_delimiter(&padded_td), padded_td);
+        assert_eq!(ensure_av1_temporal_delimiter(padded_td.to_vec()), padded_td);
 
         let delta = [0x1a, 0x02, 0x01, 0x02];
         assert!(!av1_has_sequence_header(&delta));
         assert!(!is_sync_keyframe_with_headers(Codec::AV1, &delta));
         assert_eq!(
-            ensure_av1_temporal_delimiter(&delta),
+            ensure_av1_temporal_delimiter(delta.to_vec()),
             [0x12, 0x00, 0x1a, 0x02, 0x01, 0x02]
         );
 
@@ -1978,8 +2121,27 @@ mod tests {
         assert_eq!(vaapi_bitrate_prop(6_000), 6_000);
         assert_eq!(vaapi_bitrate_prop(10), 100);
 
+        // HRD 缓冲取 GStreamer 允许的最小值：峰值码率（向下取整）的一半，不能比 `max_bitrate / 2` 小
+        for (kbps, pct) in [
+            (20_000, 67),
+            (5_000, 67),
+            (6_001, 67),
+            (101, 66),
+            (5_000, 100),
+        ] {
+            let peak = kbps * 100 / pct;
+            let cpb = vaapi_cpb_kbits(kbps, pct);
+            assert!(
+                cpb >= peak / 2 && cpb <= peak / 2 + 1,
+                "{kbps} kbps / {pct}%: {cpb}"
+            );
+        }
+        // 20 Mbps 时约 0.75 秒的目标码率，而不是默认的约 3 秒
+        assert_eq!(vaapi_cpb_kbits(20_000, 67), 14_925);
+        assert_eq!(vaapi_cpb_kbits(5_000, 100), 2_500);
+
         let t0 = Instant::now();
-        let mut st = VaBitrateState::new(8_000);
+        let mut st = Hysteresis::new(VA_BITRATE_RULE, 8_000);
         // 小幅波动不计时、不触发
         st.set_target(7_000, t0);
         assert!(st.pending.is_none());
@@ -2006,6 +2168,37 @@ mod tests {
             st.should_apply(true, t1 + BITRATE_RETRY_BACKOFF),
             Some(8_000)
         );
+    }
+
+    #[test]
+    fn nvenc_vbv_follows_sustained_bitrate_changes() {
+        let vbv = |kbps| nvenc_vbv_kbits(kbps, 60);
+        let t0 = Instant::now();
+        let mut st = Hysteresis::new(NVENC_VBV_RULE, vbv(20_000));
+
+        // 20 → 14 Mbps：VBV 差不到一倍，不重设；反正要出关键帧时也差不到 1.5 倍
+        st.set_target(vbv(14_000), t0);
+        assert!(st.pending.is_none());
+        assert_eq!(st.should_apply(false, t0 + Duration::from_secs(60)), None);
+        assert_eq!(st.should_apply(true, t0), None);
+
+        // 20 → 5 Mbps（VBV 1333 → 533 kbit）：持续 2 秒才重设；中途要出关键帧就顺带重设
+        st.set_target(vbv(5_000), t0);
+        assert_eq!(st.should_apply(false, t0 + Duration::from_secs(1)), None);
+        assert_eq!(st.should_apply(true, t0), Some(533));
+        assert_eq!(st.should_apply(false, t0 + BITRATE_DROP_HOLD), Some(533));
+        st.mark_applied(533);
+
+        // 回到 50 Mbps（VBV 3333 kbit，5 Mbps 时的 VBV 只有平均一帧的 64%）：持续 6 秒才重设
+        let t1 = t0 + Duration::from_secs(3);
+        st.set_target(vbv(50_000), t1);
+        assert_eq!(st.should_apply(false, t1 + Duration::from_secs(5)), None);
+        assert_eq!(st.should_apply(false, t1 + BITRATE_RAISE_HOLD), Some(3_333));
+
+        // 低码率区间 VBV 有下限：1 → 8 Mbps 不动 VBV
+        let mut low = Hysteresis::new(NVENC_VBV_RULE, vbv(1_000));
+        low.set_target(vbv(8_000), t0);
+        assert_eq!(low.should_apply(true, t0 + Duration::from_secs(60)), None);
     }
 
     #[test]
@@ -2166,6 +2359,10 @@ mod tests {
     }
 
     // ───────────────────────────── 实机硬件测试辅助与用例 ─────────────────────────────
+    //
+    // 实机测试默认不跑（`#[ignore]`，和仓库里其他依赖环境的测试一样），在有显卡的机器上这样跑：
+    //   AIRHAND_REQUIRE_HW_TEST=1 cargo test --lib host::encoder::linux -- --ignored --nocapture
+    // 设了 AIRHAND_REQUIRE_HW_TEST=1 时找不到硬件算失败，不跳过；解码校验要装 ffmpeg。
 
     fn require_hw() -> bool {
         std::env::var("AIRHAND_REQUIRE_HW_TEST")
@@ -2352,6 +2549,7 @@ mod tests {
 
     /// 实机 VA-API 测试（H.264 / HEVC / AV1、≥30 帧防 iHD `ref-frames` 回归、非 4/16 对齐步长与色彩校验）。
     #[test]
+    #[ignore = "needs a VA-API GPU (AIRHAND_REQUIRE_HW_TEST=1 cargo test -- --ignored)"]
     fn vaapi_codecs_and_strides() {
         ensure_gst().unwrap();
         let nodes = discover_vaapi_nodes(None);
@@ -2395,8 +2593,9 @@ mod tests {
         }
     }
 
-    /// 实机 NVENC 测试（H.264 / HEVC / 可选 AV1、非 4/16 对齐步长、无 IDR 软调码率与色彩校验）。
+    /// 实机 NVENC 测试（H.264 / HEVC / 可选 AV1、非 4/16 对齐步长、无 IDR 软调码率、VBV 重设与色彩校验）。
     #[test]
+    #[ignore = "needs an NVIDIA GPU (AIRHAND_REQUIRE_HW_TEST=1 cargo test -- --ignored)"]
     fn nvenc_codecs_strides_and_zero_idr_bitrate_drop() {
         ensure_gst().unwrap();
         let mut ok_codecs = Vec::new();
@@ -2436,6 +2635,12 @@ mod tests {
             if i == 60 {
                 enc.set_bitrate(5_000);
             }
+            // 这一段只看软调码率本身：VBV 的计时一直留在刚开始，不让它在循环里到期重设（重设见下面）
+            if let Mode::Nvenc { vbv: Some(vbv), .. } = &mut enc.mode
+                && let Some((_, dir)) = vbv.pending
+            {
+                vbv.pending = Some((Instant::now(), dir));
+            }
             let ef = enc
                 .encode(&frames[i % frames.len()], i == 0)
                 .unwrap()
@@ -2461,13 +2666,43 @@ mod tests {
             avg_after * 1.5 < avg_before,
             "expected NVENC bitrate drop to shrink P-frames immediately: before={avg_before:.0}B after={avg_after:.0}B"
         );
+
+        // 降码率持续超过 2 秒：VBV 按 5 Mbps 重设（1333 → 533 kbit），编码器整个重新初始化，
+        // 这一帧是带 SPS/PPS 的 IDR。驱动不支持自定义 VBV（没有这个属性）时不重设
+        let resized = match &mut enc.mode {
+            Mode::Nvenc { vbv: Some(vbv), .. } => {
+                let (_, dir) = vbv.pending.expect("20 -> 5 Mbps should start the VBV hold");
+                vbv.pending = Some((
+                    Instant::now() - BITRATE_DROP_HOLD - Duration::from_millis(50),
+                    dir,
+                ));
+                true
+            }
+            _ => false,
+        };
+        if resized {
+            let ef = enc
+                .encode(&frames[0], false)
+                .unwrap()
+                .expect("1-in-1-out frame");
+            assert!(
+                ef.key,
+                "resizing the VBV should restart with an IDR and SPS/PPS"
+            );
+            assert_eq!(
+                enc.enc.property::<u32>("vbv-buffer-size"),
+                nvenc_vbv_kbits(5_000, 60)
+            );
+            stream.extend_from_slice(&ef.data);
+        }
         if let Some(n) = ffmpeg_strict_decode_count(Codec::H264, &stream, "nvenc-bitrate-drop") {
-            assert_eq!(n, 120);
+            assert_eq!(n, 120 + usize::from(resized));
         }
     }
 
-    /// 实机 VA-API 滞回与 AV1 READY→PLAYING 码率切换验证。
+    /// 实机 VA-API 滞回、HRD 缓冲与 AV1 READY→PLAYING 码率切换验证。
     #[test]
+    #[ignore = "needs a VA-API GPU (AIRHAND_REQUIRE_HW_TEST=1 cargo test -- --ignored)"]
     fn vaapi_bitrate_hysteresis_and_av1_ready_cycle() {
         ensure_gst().unwrap();
         let Ok(mut enc) = LinuxHwEncoder::new_vaapi(Codec::H264, 640, 360, 30, 8_000, None) else {
@@ -2482,6 +2717,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(f0.key);
+        // GStreamer 接受了设的 HRD 缓冲（太小的话会换回 2 秒的默认值，并写回 `cpb-size`）
+        let Mode::Vaapi {
+            target_percentage, ..
+        } = enc.mode
+        else {
+            unreachable!()
+        };
+        if enc.enc.find_property("cpb-size").is_some() {
+            assert_eq!(
+                enc.enc.property::<u32>("cpb-size"),
+                vaapi_cpb_kbits(8_000, target_percentage)
+            );
+        }
 
         // 小幅波动不发关键帧
         enc.set_bitrate(7_000);
@@ -2512,7 +2760,14 @@ mod tests {
             .unwrap();
         assert!(f3.key, "sustained >=1.25x drop should reconfigure with IDR");
         if let Mode::Vaapi { rate, .. } = &enc.mode {
-            assert_eq!(rate.active_kbps, 5_000);
+            assert_eq!(rate.active, 5_000);
+        }
+        // 降码率之后 HRD 缓冲跟着变小，不沿用 8 Mbps 时的大小
+        if enc.enc.find_property("cpb-size").is_some() {
+            assert_eq!(
+                enc.enc.property::<u32>("cpb-size"),
+                vaapi_cpb_kbits(5_000, target_percentage)
+            );
         }
 
         // 若支持 VA-API AV1，额外验证 READY→PLAYING 码率切换后仍能严格解码

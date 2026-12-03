@@ -46,6 +46,11 @@ jobs:
         with:
           components: rustfmt
 
+      # 依赖（Tauri、WebKitGTK 绑定等）的编译结果缓存起来，同一个 PR 再推送时不用从头编译
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client/src-tauri
+
       - name: Check formatting of changed Rust files
         run: |
           base="origin/${GITHUB_BASE_REF}"
