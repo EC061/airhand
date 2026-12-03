@@ -125,6 +125,10 @@ x11rb = { version = "0.13", features = ["shm", "damage", "xfixes", "randr", "xte
 # 不链接 libfuse：经 fusermount3 挂载
 fuser = { version = "0.15", default-features = false }
 libpulse-binding = "2"
+# 硬件视频编码（VA-API / NVENC）：使用系统 GStreamer（Debian 12 为 1.22），与 WebKitGTK 共用同一套运行时库
+gstreamer = { version = "0.23", features = ["v1_22"] }
+gstreamer-app = { version = "0.23", features = ["v1_22"] }
+gstreamer-video = { version = "0.23", features = ["v1_22"] }
 
 # macOS 被控端：ScreenCaptureKit 采集画面和系统声音，VideoToolbox 硬件编码，CGEvent 注入键鼠，
 # NSPasteboard 检测剪贴板变化。与 Tauri 用同一套 objc2 绑定（版本一致，不会重复编译两份）；
